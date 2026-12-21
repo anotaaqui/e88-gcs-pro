@@ -1,0 +1,16 @@
+# E88 GCS Pro v3
+
+Inclui:
+- **PS2 / Gamepad configurável** (`/api/ps2/mapping` + painel PS2 Map com deadzone, eixos e botões).
+- **Mapeamento com giro em passos** (`15°`, `22.5°`, `30°`, `45°`, `60°`, `90°`, `180°`) via tecla `H`, botão PS2 ou `/api/scan/step`.
+- **POV 3D + Câmera real** com controles independentes de alpha (`Cam α` e `3D α`).
+- **Gerenciador de cenas** (`/api/scenes/save`, `/api/scenes/load`, `/api/scenes`) com **relocalização por âncoras** (Gauss-Newton 3D).
+
+## PowerShell
+```powershell
+python -m venv .venv
+.\venv\Scripts\python.exe -m pip install --upgrade pip
+.\venv\Scripts\pip.exe install -e .
+.\venv\Scripts\pytest.exe -v
+.\venv\Scripts\uvicorn.exe e88_gcs.server:app --app-dir src --host 0.0.0.0 --port 8080 --reload
+```
