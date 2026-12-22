@@ -1118,6 +1118,16 @@
     });
     window.addEventListener('keyup', ev => { e88KeysDown.delete(ev.code); });
     window.addEventListener('blur', () => { e88KeysDown.clear(); e88ReleasePointers(); });
+    // Seletores/campos numericos do painel nao podem "prender" o foco: com foco em
+    // select/input o teclado era ignorado (setas de roll/pitch nao chegavam ao controle).
+    document.addEventListener('change', ev => {
+      const t = ev.target;
+      if (!t || !t.tagName) return;
+      const ty = String(t.type || '').toLowerCase();
+      if (t.tagName === 'SELECT' || (t.tagName === 'INPUT' && ['number', 'checkbox', 'radio', 'range'].includes(ty))) {
+        try { t.blur(); } catch {}
+      }
+    });
     function e88ReleasePointers() {
       ['L', 'R'].forEach(side => {
         e88Pointer[side] = { x: 0, y: 0, drag: false };
