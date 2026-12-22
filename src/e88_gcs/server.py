@@ -57,7 +57,7 @@ WEB_HTML = BASE_DIR / "web" / "e88_gcs_pro.html"
 DATA_DIR = Path(os.environ.get("E88_GCS_DATA_DIR", str(BASE_DIR / "data")))
 OTA_DIR = DATA_DIR / "ota"
 
-app = FastAPI(title="E88 GCS Pro Backend", version="0.9.19")
+app = FastAPI(title="E88 GCS Pro Backend", version="0.9.20")
 
 # Token opcional de LAN: se E88_GCS_TOKEN estiver definido, mutações exigem
 # header X-GCS-Token. Sem a variável, comportamento atual (LAN confiável).
@@ -152,15 +152,18 @@ _last_depth_frame_ts: float = 0.0
 topology = TopologyBridgeManager()
 
 _c3_bridge_status: dict[str, Any] = {}
+_c3_bridge_wifi: list[dict[str, Any]] = []
 
 
 def _on_c3_serial_packet(pkt: dict[str, Any]) -> None:
-    global _c3_bridge_status
+    global _c3_bridge_status, _c3_bridge_wifi
     norm = topology.ingest_c3_uplink(pkt)
     typ = norm.get("type")
     payload = norm.get("payload") or {}
     topology.mark_link("base_to_c3", True, f"serial_rx:{typ}")
-    if typ == "bridge_status" and isinstance(payload, dict):
+    if typ == "bridge_wifi_list" and isinstance(payload, dict):
+        _c3_bridge_wifi = list(payload.get("networks") or [])
+    elif typ == "bridge_status" and isinstance(payload, dict):
         _c3_bridge_status = dict(payload)
         topology.mark_link("base_to_c3", True, f"bridge:{payload.get('mode','?')}:{payload.get('state','?')}")
     elif typ == "udp_rx" and isinstance(payload, dict):
@@ -2849,7 +2852,17 @@ class C3BridgeConfigRequest(BaseModel):
 @app.get("/api/c3/bridge/status")
 def api_c3_bridge_status() -> dict:
     return {"ok": True, "bridge": dict(_c3_bridge_status), "serial": c3_serial.status(),
+            "wifi_nearby": list(_c3_bridge_wifi),
             "transport": e88_native.status()["config"].get("transport", "udp")}
+
+
+@app.post("/api/c3/bridge/scan")
+def api_c3_bridge_scan() -> dict:
+    """Pede ao firmware do C3 um scan Wi-Fi (para achar o AP do drone no bridge)."""
+    if not c3_serial.connected:
+        raise HTTPException(status_code=409, detail="c3_serial_not_connected")
+    sent = c3_serial.send_packet({"type": "wifi_scan_bridge"})
+    return {"ok": bool(sent), "sent": bool(sent)}
 
 
 @app.post("/api/c3/bridge/config")

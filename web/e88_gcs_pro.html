@@ -725,7 +725,7 @@
 
     // ===== Workspace de janelas: arrastar (título), redimensionar (canto),
     // recolher, maximizar (duplo clique no título), layout salvo. =====
-    const WIN_KEY = 'e88_win_layout_v3';
+    const WIN_KEY = 'e88_win_layout_v4';
     const WIN_DEFAULTS = {
       boxInstruments: { x: 0, y: 0, w: .185, h: .52 },
       boxScenes: { x: 0, y: .53, w: .185, h: .24 },
@@ -739,8 +739,8 @@
       boxWifi: { x: .813, y: .39, w: .187, h: .35 },
       boxMapNav: { x: .813, y: .75, w: .187, h: .25 },
       boxPs2: { x: .20, y: .08, w: .58, h: .80, collapsed: true },
-      boxE88: { x: .27, y: .06, w: .46, h: .68, collapsed: false },
-      boxE88Cfg: { x: .30, y: .05, w: .44, h: .84, collapsed: true },
+      boxE88: { x: .50, y: .07, w: .47, h: .66, collapsed: false },
+      boxE88Cfg: { x: .02, y: .05, w: .46, h: .88, collapsed: false },
     };
     let winZ = 10;
     const winEls = {};
@@ -1280,16 +1280,35 @@
       if (spec.port && $('e88Port')) $('e88Port').value = spec.port;
     }
     let e88BenchOn = false;
+    let e88BridgeNearby = [];
     async function e88LoadBridgeStatus() {
       try {
         const r = await fetch(`${apiBase()}/api/c3/bridge/status`); if (!r.ok) return;
         const d = await r.json(), b = d.bridge || {}, ser = d.serial || {};
         let txt = 'serial C3 desconectada';
         if (ser.connected) {
-          if (b.mode) txt = `${b.mode} · ${b.state || 'conectando'}${b.ssid ? ' · ' + b.ssid : ''}${b.ip && b.ip !== '-' ? ' · IP ' + b.ip : ''} → ${b.host || '?'}:${b.port || '?'} · vídeo ${b.video_port || 8888}`;
+          const oled = b.oled ? ` · OLED ${b.oled_pins || '?'} ${b.oled_size || ''}` : ' · OLED não achado';
+          if (b.mode) txt = `${b.mode} · ${b.state || 'conectando'}${b.ssid ? ' · ' + b.ssid : ''}${b.ip && b.ip !== '-' ? ' · IP ' + b.ip : ''} → ${b.host || '?'}:${b.port || '?'}${oled}`;
           else txt = `serial OK (${ser.port}) · aguardando status do firmware`;
         }
         if ($('e88BridgeStatus')) $('e88BridgeStatus').innerHTML = `<div class="k">Bridge C3</div><div class="v">${txt}</div>`;
+        const near = Array.isArray(d.wifi_nearby) ? d.wifi_nearby : [];
+        if (near.length) {
+          e88BridgeNearby = near;
+          const sel = $('e88BridgeScanSel');
+          if (sel) {
+            const cur = sel.value;
+            sel.innerHTML = '<option value="">— escolha a rede do drone —</option>' + near.map(n => {
+              const auth = (n.auth === 0) ? 'aberta' : '🔒';
+              return `<option value="${String(n.ssid || '').replace(/"/g, '&quot;')}">${n.ssid} · ${n.rssi} dBm · ${auth}</option>`;
+            }).join('');
+            if (cur) sel.value = cur;
+            if (!sel.value && !$('e88BridgeSsid').value) {
+              const guess = near.find(n => /E88|WIFI|UAV|DRONE|PRO/i.test(String(n.ssid || '')));
+              if (guess) { sel.value = guess.ssid; $('e88BridgeSsid').value = guess.ssid; }
+            }
+          }
+        }
       } catch {}
     }
     async function e88EnsureC3Serial() {
@@ -1365,6 +1384,17 @@
       if ($('btnOpenE88Cfg')) $('btnOpenE88Cfg').onclick = openCfg;
       if ($('btnOpenE88CfgTop')) $('btnOpenE88CfgTop').onclick = openCfg;
       if ($('btnCloseE88Cfg')) $('btnCloseE88Cfg').onclick = () => { const p = $('boxE88Cfg'); if (p) p.classList.add('collapsed'); };
+      if ($('e88BridgeScanSel')) $('e88BridgeScanSel').onchange = () => {
+        const v = $('e88BridgeScanSel').value;
+        if (v) $('e88BridgeSsid').value = v;
+      };
+      if ($('e88BridgeScan')) $('e88BridgeScan').onclick = async () => {
+        const conn = await e88EnsureC3Serial();
+        if (!conn.ok) { e88SetSend('C3 serial: ' + (conn.error || 'falha')); return; }
+        const r = await postApi('/api/c3/bridge/scan', {});
+        e88SetSend(r.ok ? 'C3 escaneando Wi‑Fi...' : 'falha ao pedir scan ao C3');
+        if (r.ok) { setTimeout(() => { e88LoadBridgeStatus(); }, 3000); }
+      };
       if ($('e88BridgeApply')) $('e88BridgeApply').onclick = async () => {
         const conn = await e88EnsureC3Serial();
         if (!conn.ok) { e88SetSend('C3 serial: ' + (conn.error || 'falha')); if (typeof log === 'function') log('C3 serial: ' + (conn.error || 'falha'), 'WARN'); return; }
@@ -3945,6 +3975,12 @@
           <button id="e88LinkDisconnect" class="warn">Desligar link</button>
         </div>
         <div class="panel-title" style="margin-top:4px">Bridge ESP32-C3 (opcional — comandos + vídeo pelo USB; S3 ausente)</div>
+        <div class="grid2">
+          <label>Redes vistas pelo C3
+            <select id="e88BridgeScanSel"><option value="">— escanear Wi‑Fi —</option></select>
+          </label>
+          <button id="e88BridgeScan" class="primary" title="Pede ao C3 para escanear o Wi‑Fi e listar o AP do drone">Escanear Wi‑Fi (C3)</button>
+        </div>
         <div class="grid2">
           <label>Wi-Fi do drone (SSID) <input id="e88BridgeSsid" placeholder="ex: E88PRO-XXXX" /></label>
           <label>Senha do Wi-Fi <input id="e88BridgePass" type="password" /></label>

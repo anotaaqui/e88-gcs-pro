@@ -312,6 +312,48 @@ static bool telemetryTestToggle(const String& line) {
   return true;
 }
 
+// ---------- scan Wi-Fi pelo C3 (acha o AP do drone para o bridge) ----------
+static void sendBridgeWifiScan() {
+  // Reset do radio: em "connecting" o scan do core ESP32 retorna -2 (WIFI_SCAN_FAILED).
+  WiFi.disconnect(true, false);
+  delay(80);
+  WiFi.mode(WIFI_OFF);
+  delay(120);
+  WiFi.mode(WIFI_STA);
+  delay(150);
+  int raw = WiFi.scanNetworks(false, true);
+  int n = raw < 0 ? 0 : raw;
+  String out;
+  out.reserve(256 + n * 80);
+  out = "{\"type\":\"bridge_wifi_list\",\"payload\":{\"count\":";
+  out += raw;
+  out += ",\"networks\":[";
+  int shown = 0;
+  for (int i = 0; i < n && shown < 24; i++) {
+    String ssid = WiFi.SSID(i);
+    if (ssid.length() == 0) continue;
+    ssid.replace("\"", "'");
+    if (shown > 0) out += ",";
+    out += "{\"ssid\":\"";
+    out += ssid;
+    out += "\",\"rssi\":";
+    out += WiFi.RSSI(i);
+    out += ",\"auth\":";
+    out += (int)WiFi.encryptionType(i);
+    out += ",\"ch\":";
+    out += WiFi.channel(i);
+    out += "}";
+    shown++;
+  }
+  out += "]}}";
+  Serial.println(out);
+  WiFi.scanDelete();
+  // Retoma a funcao normal apos o scan (AP do S3 ou AP do drone se ja configurado).
+  if (mode == MODE_E88_BRIDGE && bridgeSsid.length() > 0) startE88Wifi();
+  else { WiFi.begin(S3_AP_SSID, S3_AP_PASS); }
+  oledShowStatus();
+}
+
 // ---------- bridge E88 (UDP binario/JSON pelos dois lados via USB) ----------
 static void startE88Wifi() {
   if (bridgeSsid.length() == 0) return;
@@ -450,6 +492,7 @@ static void sendToS3(const String& line) {
 
 static void handleSerialLine(const String& line) {
   if (telemetryTestToggle(line)) return;
+  if (line.indexOf("\"wifi_scan_bridge\"") >= 0) { sendBridgeWifiScan(); return; }
   if (line.indexOf("\"bridge_config\"") >= 0) { handleBridgeConfig(line); return; }
   if (line.indexOf("\"udp_tx\"") >= 0) { sendHexUdp(line); return; }
   if (simMode) { handleCommandInSim(line); return; }

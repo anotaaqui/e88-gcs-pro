@@ -1,5 +1,9 @@
 # Changelog — E88 GCS Pro
 
+## 0.9.20 (2026-12-22)
+
+- Bridge C3 com scan Wi-Fi: firmware wifi_scan_bridge/bridge_wifi_list; POST /api/c3/bridge/scan; seletor "Redes vistas pelo C3" na janela de configuracao com auto-selecao de rede E88; janela de configuracao visivel por padrao (layout v4) ao lado do controle.
+
 ## 0.9.19 (2026-12-22)
 
 - OLED de status no firmware do ESP32-C3: probe I2C automatico (5/6 para placa 0.42" 72x40 com offset 28; 4/5 e outros pares para 128x64; 0x3C/0x3D); 4 linhas mostrando versao, papel (BRIDGE/S3 RELAY/TESTE), estado atual (CONECTADO/CONECTANDO/AGUARDA CFG/DESCONECT/S3 OK) e IP ou TX/RX; bridge_status reporta oled/pinos/tamanho/endereco/tx/rx. Firmware 0.9.19 gravado na COM6 e validado (OLED 5/6 72x40 0x3C).

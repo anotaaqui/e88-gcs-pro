@@ -1,4 +1,10 @@
-# E88 GCS Pro v49 (0.9.19)
+# E88 GCS Pro v49 (0.9.20)
+
+## 0.9.20 — Bridge C3 com scan de Wi‑Fi do drone + duas janelas visíveis
+
+- Janela **Controle E88 — Configuração & Mapeamento** agora abre visível ao lado do controle (layout v4; botões ⚙ E88 Config no topo e ⚙ Config/Mapeamento no controle).
+- **Scan Wi‑Fi pelo C3**: `POST /api/c3/bridge/scan` manda o firmware escanear (`WiFi.scanNetworks`) e devolver `bridge_wifi_list`; o resultado aparece em `/api/c3/bridge/status` (`wifi_nearby`) e no seletor **Redes vistas pelo C3** (SSID, dBm, aberta/🔒), com botão **Escanear Wi‑Fi (C3)**. Ao escolher, preenche o SSID do drone (auto-seleciona rede com E88/WIFI/UAV/DRONE/PRO).
+- Fluxo bridge: **Escanear Wi‑Fi (C3)** → escolher o AP do drone → senha (vazia se aberta) → **Conectar C3 ao Wi‑Fi do drone** → **Ligar link E88** com transporte **Bridge ESP32-C3 USB** (opcional; padrão continua base direto via UDP). O status (`bridge_status`/OLED) mostra o papel e o estado (BRIDGE/CONECTANDO/CONECTADO/AGUARDA CFG).
 
 ## 0.9.19 — OLED de status no ESP32-C3 (probe I²C automático, 72×40 e 128×64)
 
