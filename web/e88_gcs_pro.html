@@ -224,6 +224,20 @@
     .stick-popover .pop-opt:disabled { opacity: 0.45; cursor: not-allowed; }
     .stick-popover .pop-opt small { font-size: 10px; color: #94a3b8; }
 
+    /* Controle E88 simulado (aba E88) */
+    .e88-remote { display: flex; flex-direction: column; gap: 7px; }
+    .e88-sticks { display: flex; gap: 14px; align-items: center; justify-content: center; }
+    .e88-stick { width: 108px; height: 108px; border-radius: 50%; border: 1px solid #3a4c60; background: radial-gradient(circle at 50% 50%, #16222f 0%, #0b1118 75%); position: relative; touch-action: none; user-select: none; flex: none; }
+    .e88-stick::before, .e88-stick::after { content: ''; position: absolute; background: #223548; }
+    .e88-stick::before { left: 50%; top: 6px; bottom: 6px; width: 1px; }
+    .e88-stick::after { top: 50%; left: 6px; right: 6px; height: 1px; }
+    .e88-knob { position: absolute; left: 50%; top: 50%; width: 34px; height: 34px; margin: -17px 0 0 -17px; border-radius: 50%; background: #2f81f7; border: 2px solid #a9d1ff; box-shadow: 0 0 10px rgba(47,129,247,.7); pointer-events: none; }
+    .e88-pad-btn { font-size: 11px; padding: 6px 4px; }
+    .e88-bind-row { display: grid; grid-template-columns: 1fr auto auto auto auto; gap: 4px; align-items: center; font-size: 11px; padding: 2px 0; border-bottom: 1px solid rgba(58,76,96,.35); }
+    .e88-bind-row button { font-size: 10px; padding: 3px 6px; }
+    .e88-bind-chip { color: #7ef0d4; font-family: ui-monospace, Consolas, monospace; font-size: 10px; white-space: nowrap; }
+    .e88-actions { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; }
+    .e88-actions button { font-size: 11px; padding: 6px 4px; }
   </style>
 </head>
 <body>
@@ -415,6 +429,22 @@
           <button id="btnAutoOrigin" class="ok" title="Fixa automaticamente a origem no primeiro clique se não houver origem">Auto-Origem: ON</button>
           <button id="btnStepScan">Mapear: giro em graus (H)</button>
         </div>
+        <div class="panel-title" style="margin-top:6px">Iniciar / Direcional (como no controle)</div>
+        <div class="grid2">
+          <button id="btnStartDrone" class="ok" title="Simula o botão do controle com as luzes piscando: pareia/libera o drone (arm + unlock/calibração do perfil)">🔘 Ligar / Parear</button>
+          <button id="btnThrUp" class="primary" title="Empurra o direcional para cima (throttle) por 0,6 s e volta ao neutro">▲ Subir (direcional)</button>
+        </div>
+        <div class="grid3">
+          <button id="btnThrDown" title="Throttle para baixo">▼ Descer</button>
+          <button id="btnYawLeft" title="Girar para a esquerda">↺ Esq</button>
+          <button id="btnYawRight" title="Girar para a direita">↻ Dir</button>
+          <button id="btnPitchFwd" title="Pitch para frente">⬆ Frente</button>
+          <button id="btnPitchBack" title="Pitch para trás">⬇ Trás</button>
+          <button id="btnRollLeft" title="Roll para a esquerda">◀ Lado</button>
+          <button id="btnRollRight" title="Roll para a direita">▶ Lado</button>
+          <button id="btnRcNeutral" title="Soltar o stick (neutro)">■ Neutro</button>
+        </div>
+        <div id="startHint" class="kv"><div class="k">Início</div><div class="v">1) Ligar/Parear  2) ▲ Subir no direcional</div></div>
         <div id="wpList" class="wp-list"><div style="color:#64748b">Nenhum waypoint na missão.</div></div>
         <div class="grid2">
           <button id="btnUploadRoute" class="primary">Enviar Missão</button>
@@ -431,6 +461,7 @@
           <button data-tab="diag">Calib</button>
           <button data-tab="motors">Motores</button>
           <button data-tab="fw">FW/EKF</button>
+          <button data-tab="e88">Controle E88</button>
         </div>
         <div id="tab-ps2" class="tab-pane active">
           <div class="kv"><div class="k">Gamepad</div><div id="ps2State" class="v">Aguardando PS2...</div></div>
@@ -544,6 +575,50 @@
             <button id="btnDepthProcessNow">Processar frame agora</button>
           </div>
           <div id="depthCfgInfo" class="kv" style="margin-top:4px"><div class="k">Depth/YOLOE</div><div class="v">--</div></div>
+        </div>
+        <div id="tab-e88" class="tab-pane">
+          <div class="e88-remote">
+            <div class="kv"><div class="k">Link E88 nativo</div><div id="e88LinkStatus" class="v">desligado</div></div>
+            <div class="grid2">
+              <label>Perfil
+                <select id="e88Profile">
+                  <option value="e88pro_7099_legacy9">E88 Pro Legacy 9 bytes (UDP 7099)</option>
+                  <option value="e88pro_7099_gl21">E88 Pro GL 21 bytes (UDP 7099)</option>
+                  <option value="wifi_8k_8090">WIFI_8K 8 bytes (UDP 8090)</option>
+                </select>
+              </label>
+              <label>Host <input id="e88Host" value="192.168.1.1" /></label>
+              <label>Porta <input id="e88Port" type="number" value="7099" /></label>
+              <label>Gear <select id="e88Gear"><option value="1">1 (40)</option><option value="2">2 (60)</option><option value="3">3 (127)</option></select></label>
+            </div>
+            <div class="grid2">
+              <label style="font-size:10px;color:#94a3b8;display:flex;align-items:center;gap:4px"><input id="e88AllowFlight" type="checkbox" /> Permitir comandos de voo</label>
+              <label style="font-size:10px;color:#94a3b8;display:flex;align-items:center;gap:4px"><input id="e88Deadman" type="checkbox" checked /> Deadman 300 ms</label>
+            </div>
+            <div class="grid2">
+              <button id="e88LinkConnect" class="primary">Ligar link E88</button>
+              <button id="e88LinkDisconnect" class="warn">Desligar link</button>
+            </div>
+            <div class="e88-sticks">
+              <div>
+                <div class="e88-stick" id="e88StickL"><div class="e88-knob" id="e88KnobL"></div></div>
+                <div style="text-align:center;font-size:10px;color:#8fa5bd">Esq: Throttle / Yaw</div>
+              </div>
+              <div>
+                <div class="e88-stick" id="e88StickR"><div class="e88-knob" id="e88KnobR"></div></div>
+                <div style="text-align:center;font-size:10px;color:#8fa5bd">Dir: Pitch / Roll</div>
+              </div>
+            </div>
+            <div id="e88StickOut" class="kv"><div class="k">Stick</div><div class="v">T:0.00 Y:0.00 P:0.00 R:0.00</div></div>
+            <div class="e88-actions" id="e88Actions"></div>
+            <div class="kv"><div class="k">Envio</div><div id="e88SendStatus" class="v">aguardando</div></div>
+            <div class="panel-title" style="margin-top:4px">Teclado e gamepad (salvo no banco)</div>
+            <div style="max-height:230px;overflow:auto" id="e88BindList"></div>
+            <div class="grid2">
+              <button id="e88BindReset">Mapeamento padrão</button>
+              <button id="e88TestNeutral">Soltar (neutro)</button>
+            </div>
+          </div>
         </div>
       </div>
     
@@ -904,8 +979,358 @@
         btn.classList.add('primary');
         document.querySelectorAll('.tab-pane').forEach(p => p.classList.remove('active'));
         $(`tab-${btn.dataset.tab}`).classList.add('active');
+        if (typeof window.__e88RefreshActive === 'function') window.__e88RefreshActive();
       };
     });
+
+    // ===== Controle E88 simulado (aba E88): 2 sticks, botoes do protocolo, teclado e gamepad =====
+    const E88_ACTIONS = [
+      { id: 'throttle_up', label: 'Throttle ↑ (subir)', cont: true },
+      { id: 'throttle_down', label: 'Throttle ↓ (descer)', cont: true },
+      { id: 'yaw_left', label: 'Yaw ↺ (girar esq.)', cont: true },
+      { id: 'yaw_right', label: 'Yaw ↻ (girar dir.)', cont: true },
+      { id: 'pitch_fwd', label: 'Pitch ⬆ (frente)', cont: true },
+      { id: 'pitch_back', label: 'Pitch ⬇ (trás)', cont: true },
+      { id: 'roll_left', label: 'Roll ◀ (lado esq.)', cont: true },
+      { id: 'roll_right', label: 'Roll ▶ (lado dir.)', cont: true },
+      { id: 'start_pair', label: '🔘 Ligar/Parear (botão do controle)' },
+      { id: 'takeoff', label: 'Decolar' },
+      { id: 'land', label: 'Pousar' },
+      { id: 'hover', label: 'Pairar' },
+      { id: 'rtl', label: 'RTL (voltar)' },
+      { id: 'emergency_stop', label: 'Emergência (corta motores)' },
+      { id: 'calibrate_gyro', label: 'Calibrar giroscópio' },
+      { id: 'headless_toggle', label: 'Headless' },
+      { id: 'camera_toggle', label: 'Trocar câmera' },
+      { id: 'flip', label: 'Flip' },
+      { id: 'altitude_toggle', label: 'Altitude hold' },
+      { id: 'stop_flight', label: 'Stop flight' },
+    ];
+    const E88_DEFAULTS = {
+      throttle_up: { key: 'KeyW', gp: 'axis:1-' }, throttle_down: { key: 'KeyS', gp: 'axis:1+' },
+      yaw_left: { key: 'KeyA', gp: 'axis:0-' }, yaw_right: { key: 'KeyD', gp: 'axis:0+' },
+      pitch_fwd: { key: 'ArrowUp', gp: 'axis:3-' }, pitch_back: { key: 'ArrowDown', gp: 'axis:3+' },
+      roll_left: { key: 'ArrowLeft', gp: 'axis:2-' }, roll_right: { key: 'ArrowRight', gp: 'axis:2+' },
+      start_pair: { key: 'Digit1', gp: 'btn:9' }, takeoff: { key: 'Digit2', gp: 'btn:3' },
+      land: { key: 'Digit3', gp: 'btn:0' }, hover: { key: 'Digit4', gp: 'btn:1' },
+      rtl: { key: 'KeyR', gp: 'btn:13' }, emergency_stop: { key: 'KeyE', gp: 'btn:2' },
+      calibrate_gyro: { key: 'KeyG', gp: 'btn:8' }, headless_toggle: { key: 'KeyH', gp: 'btn:4' },
+      camera_toggle: { key: 'KeyC', gp: 'btn:6' }, flip: { key: 'KeyF', gp: 'btn:5' },
+      altitude_toggle: { key: 'KeyT', gp: 'btn:12' }, stop_flight: { key: 'KeyX', gp: 'btn:7' },
+    };
+    const E88_GP_NAMES = { 0: '✕', 1: '○', 2: '□', 3: '△', 4: 'L1', 5: 'R1', 6: 'L2', 7: 'R2', 8: 'Sel', 9: 'Start', 12: 'D↑', 13: 'D↓', 14: 'D←', 15: 'D→' };
+    let e88Bindings = {};
+    let e88LinkInfo = { enabled: false, profile: 'e88pro_7099_legacy9', actions: [], profiles: {} };
+    let e88Pointer = { L: { x: 0, y: 0, drag: false }, R: { x: 0, y: 0, drag: false } };
+    let e88KeysDown = new Set();
+    let e88Record = null, e88RecordBase = { btns: [], axes: [] };
+    let e88PrevDiscrete = {};
+    let e88LastSent = { t: 0, vec: { roll: 0, pitch: 0, throttle: 0, yaw: 0 }, wasActive: false };
+    let e88Toggles = { headless: false, cameraBottom: false, altitudeHold: true };
+
+    function e88KeyLabel(code) {
+      if (!code) return '—';
+      return code.replace('Key', '').replace('Digit', '').replace('Arrow', '').replace('Numpad', 'Num');
+    }
+    function e88GpLabel(spec) {
+      if (!spec) return '—';
+      const [k, r] = spec.split(':');
+      return k === 'btn' ? (`btn ${r}` + (E88_GP_NAMES[+r] ? (' ' + E88_GP_NAMES[+r]) : '')) : ('eixo ' + r);
+    }
+    function e88DefaultBindings() {
+      const out = {};
+      E88_ACTIONS.forEach(a => {
+        const d = E88_DEFAULTS[a.id] || {};
+        out[a.id] = { key: d.key || '', gp: d.gp || '' };
+      });
+      return out;
+    }
+    function e88MergeBindings(saved) {
+      const out = e88DefaultBindings();
+      if (saved && typeof saved === 'object') {
+        E88_ACTIONS.forEach(a => {
+          const s = saved[a.id];
+          if (s && typeof s === 'object') {
+            if (s.key !== undefined) out[a.id].key = String(s.key || '');
+            if (s.gp !== undefined) out[a.id].gp = String(s.gp || '');
+          }
+        });
+      }
+      return out;
+    }
+    async function e88LoadBindingsFromDb() {
+      try {
+        const r = await fetch(`${apiBase()}/api/e88/remote/bindings`);
+        if (!r.ok) return e88DefaultBindings();
+        const d = await r.json();
+        return e88MergeBindings(d.bindings || {});
+      } catch { return e88DefaultBindings(); }
+    }
+    async function e88SaveBindings() {
+      try {
+        const r = await postApi('/api/e88/remote/bindings', { bindings: e88Bindings });
+        e88SetSend(r.ok ? 'mapeamento salvo no banco' : 'falha ao salvar mapeamento no banco');
+        if (!r.ok && typeof log === 'function') log('Falha ao salvar mapeamento E88 no banco', 'WARN');
+      } catch {}
+    }
+    function e88RenderBinds() {
+      const host = $('e88BindList'); if (!host) return;
+      host.innerHTML = '';
+      E88_ACTIONS.forEach(a => {
+        const b = e88Bindings[a.id] || { key: '', gp: '' };
+        const row = document.createElement('div'); row.className = 'e88-bind-row';
+        const nm = document.createElement('span'); nm.innerHTML = a.label + (a.cont ? ' <small style="color:#64748b">(segurar)</small>' : '');
+        const kc = document.createElement('span'); kc.className = 'e88-bind-chip'; kc.textContent = e88KeyLabel(b.key);
+        const kb = document.createElement('button'); kb.textContent = (e88Record && e88Record.action === a.id && e88Record.type === 'key') ? 'Aperte...' : 'Tecla';
+        kb.onclick = ev => { ev.preventDefault(); e88StartRecord(a.id, 'key'); };
+        const gc = document.createElement('span'); gc.className = 'e88-bind-chip'; gc.textContent = e88GpLabel(b.gp);
+        const gb = document.createElement('button'); gb.textContent = (e88Record && e88Record.action === a.id && e88Record.type === 'gp') ? 'Aperte...' : 'Gamepad';
+        gb.onclick = ev => { ev.preventDefault(); e88StartRecord(a.id, 'gp'); };
+        row.append(nm, kc, kb, gc, gb); host.appendChild(row);
+      });
+    }
+    function e88ActiveGp() { try { const pads = navigator.getGamepads ? navigator.getGamepads() : []; return pads ? Array.from(pads).find(Boolean) : null; } catch { return null; } }
+    function e88StartRecord(action, type) {
+      e88Record = { action, type };
+      if (type === 'gp') {
+        const gp = e88ActiveGp();
+        e88RecordBase = gp ? { btns: gp.buttons.map(b => !!(b && b.pressed)), axes: Array.from(gp.axes || []).map(v => v || 0) }
+                           : { btns: [], axes: [] };
+      }
+      e88RenderBinds();
+    }
+    window.addEventListener('keydown', ev => {
+      const tag = ((ev.target && ev.target.tagName) || '').toLowerCase();
+      if (tag === 'input' || tag === 'select' || tag === 'textarea') return;
+      if (e88Record && e88Record.type === 'key') {
+        if (['Shift', 'Control', 'Alt', 'Meta'].includes(ev.key)) return;
+        e88Bindings[e88Record.action].key = ev.code; e88Record = null; e88SaveBindings(); e88RenderBinds();
+        ev.preventDefault(); return;
+      }
+      if (!e88TabActive()) return;
+      const act = E88_ACTIONS.find(a => (e88Bindings[a.id] || {}).key === ev.code);
+      if (!act) return;
+      if (act.cont) { e88KeysDown.add(ev.code); ev.preventDefault(); }
+      else if (!ev.repeat) { ev.preventDefault(); e88Action(act.id); }
+    });
+    window.addEventListener('keyup', ev => { e88KeysDown.delete(ev.code); });
+    window.addEventListener('blur', () => { e88KeysDown.clear(); e88ReleasePointers(); });
+    function e88ReleasePointers() {
+      ['L', 'R'].forEach(side => {
+        e88Pointer[side] = { x: 0, y: 0, drag: false };
+        const k = $(side === 'L' ? 'e88KnobL' : 'e88KnobR'); if (k) k.style.transform = 'translate(0,0)';
+      });
+    }
+    function e88BindStick(elId, knobId, side) {
+      const el = $(elId), knob = $(knobId); if (!el || !knob) return;
+      const update = ev => {
+        const r = el.getBoundingClientRect(), cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+        let x = (ev.clientX - cx) / (r.width / 2), y = (ev.clientY - cy) / (r.height / 2);
+        x = Math.max(-1, Math.min(1, x)); y = Math.max(-1, Math.min(1, y));
+        const n = Math.hypot(x, y); if (n > 1) { x /= n; y /= n; }
+        e88Pointer[side] = { x, y, drag: true };
+        knob.style.transform = `translate(${x * 100}%, ${y * 100}%)`;
+      };
+      el.addEventListener('pointerdown', ev => { ev.preventDefault(); try { el.setPointerCapture(ev.pointerId); } catch {} update(ev); });
+      el.addEventListener('pointermove', ev => { if (!e88Pointer[side].drag) return; ev.preventDefault(); update(ev); });
+      const up = () => { if (!e88Pointer[side].drag) return; e88Pointer[side] = { x: 0, y: 0, drag: false }; knob.style.transform = 'translate(0,0)'; };
+      el.addEventListener('pointerup', up); el.addEventListener('pointercancel', up); el.addEventListener('lostpointercapture', up);
+    }
+    function e88SetSend(t) { const el = $('e88SendStatus'); if (el) el.textContent = t; }
+    function e88TabActive() { const p = $('tab-e88'); return !!(p && p.classList.contains('active')); }
+    window.__e88RefreshActive = () => {
+      window.__e88RemoteActive = e88TabActive();
+      if (!window.__e88RemoteActive) { e88ReleasePointers(); e88KeysDown.clear(); }
+    };
+    async function e88Action(action) {
+      const nativeAction = (name) => postApi('/api/e88/native/action', { action: name });
+      let r = null;
+      if (action === 'start_pair') r = await postApi('/api/start', {});
+      else if (action === 'takeoff') r = await postApi('/api/takeoff', { alt_m: 1.5 });
+      else if (action === 'land') r = await postApi('/api/land', {});
+      else if (action === 'hover') r = await postApi('/api/hover', {});
+      else if (action === 'rtl') r = await postApi('/api/rtl', {});
+      else if (action === 'emergency_stop') r = await postApi('/api/emergency_stop', {});
+      else if (action === 'calibrate_gyro') r = e88LinkInfo.enabled ? await nativeAction('calibrate_gyro') : await postApi('/api/calibration/gyro', {});
+      else if (action === 'stop_flight') r = e88LinkInfo.enabled ? await nativeAction('stop_flight') : await postApi('/api/motor/stop_all', {});
+      else {
+        if (!e88LinkInfo.enabled) {
+          e88SetSend(`Ligue o link E88 (nativo) para usar ${action}`);
+          if (typeof log === 'function') log(`Controle E88: ligue o link nativo E88 para usar ${action}`, 'WARN');
+          return;
+        }
+        let name = action;
+        if (action === 'headless_toggle') { e88Toggles.headless = !e88Toggles.headless; name = e88Toggles.headless ? 'headless_on' : 'headless_off'; }
+        else if (action === 'camera_toggle') { e88Toggles.cameraBottom = !e88Toggles.cameraBottom; name = e88Toggles.cameraBottom ? 'camera_bottom' : 'camera_front'; }
+        else if (action === 'altitude_toggle') { e88Toggles.altitudeHold = !e88Toggles.altitudeHold; name = e88Toggles.altitudeHold ? 'altitude_hold_on' : 'altitude_hold_off'; }
+        r = await nativeAction(name);
+      }
+      const ok = !!(r && r.ok);
+      const d = (r && r.data) || {};
+      const detail = ok ? (d.native && d.native.ok === false ? `nativo: ${d.native.error}` : (d.action || d.cmd || action)) : (d.detail || d.error || `HTTP ${r ? r.status : '?'}`);
+      e88SetSend(`${ok ? 'ok' : 'falha'}: ${action}${ok ? '' : ' ' + detail}`);
+      if (typeof log === 'function') log(`E88 ${action}: ${ok ? 'ok' : 'falha ' + detail}`, ok ? 'INFO' : 'WARN');
+    }
+    function e88GpValue(spec, gp) {
+      if (!spec || !gp) return 0;
+      const i = spec.indexOf(':'); if (i < 0) return 0;
+      const kind = spec.slice(0, i), rest = spec.slice(i + 1);
+      if (kind === 'btn') { const b = gp.buttons[Number(rest)]; return (b && (typeof b === 'object' ? b.pressed : !!b)) ? 1 : 0; }
+      if (kind === 'axis') {
+        const sign = rest.endsWith('-') ? -1 : 1, idx = parseInt(rest, 10), v = gp.axes[idx] || 0;
+        const val = sign > 0 ? Math.max(0, v) : Math.max(0, -v);
+        return val < 0.08 ? 0 : Math.min(1, val);
+      }
+      return 0;
+    }
+    function e88MaybeSendRc(vec, active) {
+      const now = Date.now(), last = e88LastSent;
+      const nonzero = Math.abs(vec.roll) + Math.abs(vec.pitch) + Math.abs(vec.throttle) + Math.abs(vec.yaw) > 0.01;
+      if (!nonzero && !last.wasActive) return;
+      if (now - last.t < 70) return;
+      // Reenvia mesmo sem mudar (deadman nativo expira em 300 ms); zero só uma vez.
+      e88LastSent = { t: now, vec: { ...vec }, wasActive: nonzero };
+      postApi('/api/rc', vec).then(r => {
+        const d = r.data || {};
+        if (r.ok && d.accepted) { if (nonzero) e88SetSend(`RC ok T:${vec.throttle} Y:${vec.yaw} P:${vec.pitch} R:${vec.roll}`); }
+        else if (r.ok && d.accepted === false && nonzero) e88SetSend(`RC recusado (${d.reason || '?'}) — clique Ligar/Parear`);
+      }).catch(() => {});
+    }
+    function e88Poll() {
+      const active = e88TabActive();
+      window.__e88RemoteActive = active;
+      const gp = e88ActiveGp();
+      if (e88Record && e88Record.type === 'gp') {
+        if (gp) {
+          let captured = null;
+          for (let i = 0; i < gp.buttons.length; i++) {
+            const p = !!(gp.buttons[i] && gp.buttons[i].pressed), was = !!e88RecordBase.btns[i];
+            if (p && !was) { captured = `btn:${i}`; break; }
+          }
+          if (!captured) {
+            for (let i = 0; i < gp.axes.length; i++) {
+              const v = gp.axes[i] || 0, was = e88RecordBase.axes[i] || 0;
+              if (Math.abs(v) > 0.65 && Math.abs(v) > Math.abs(was) + 0.2) { captured = `axis:${i}${v > 0 ? '+' : '-'}`; break; }
+            }
+          }
+          if (captured) {
+            const al = E88_ACTIONS.find(a => a.id === e88Record.action);
+            e88Bindings[e88Record.action].gp = captured; e88Record = null; e88SaveBindings(); e88RenderBinds();
+            e88SetSend(`gamepad ${captured} → ${al ? al.label : ''}`);
+          }
+        }
+        return;
+      }
+      if (!active) { e88MaybeSendRc({ roll: 0, pitch: 0, throttle: 0, yaw: 0 }, false); return; }
+      E88_ACTIONS.filter(a => !a.cont).forEach(a => {
+        const spec = (e88Bindings[a.id] || {}).gp, v = e88GpValue(spec, gp), prev = e88PrevDiscrete[a.id] || 0;
+        if (v >= 0.5 && prev < 0.5) e88Action(a.id);
+        e88PrevDiscrete[a.id] = v;
+      });
+      const cval = id => {
+        let v = 0; const b = e88Bindings[id] || {};
+        if (b.key && e88KeysDown.has(b.key)) v += 1;
+        v += e88GpValue(b.gp, gp);
+        return Math.min(1, v);
+      };
+      let throttle = cval('throttle_up') - cval('throttle_down');
+      let yaw = cval('yaw_right') - cval('yaw_left');
+      let pitch = cval('pitch_fwd') - cval('pitch_back');
+      let roll = cval('roll_right') - cval('roll_left');
+      if (e88Pointer.L.drag) { throttle += -e88Pointer.L.y; yaw += e88Pointer.L.x; }
+      if (e88Pointer.R.drag) { pitch += -e88Pointer.R.y; roll += e88Pointer.R.x; }
+      const clamp = v => Math.max(-1, Math.min(1, Math.round(v * 100) / 100));
+      const dz = v => Math.abs(v) < 0.06 ? 0 : clamp(v);
+      throttle = dz(throttle); yaw = dz(yaw); pitch = dz(pitch); roll = dz(roll);
+      e88MaybeSendRc({ roll, pitch, throttle, yaw }, true);
+      const out = $('e88StickOut');
+      if (out) out.innerHTML = `<div class="k">Stick</div><div class="v">T:${throttle.toFixed(2)} Y:${yaw.toFixed(2)} P:${pitch.toFixed(2)} R:${roll.toFixed(2)}</div>`;
+    }
+    function e88RenderActions() {
+      const host = $('e88Actions'); if (!host) return;
+      host.innerHTML = '';
+      const prof = ($('e88Profile') && $('e88Profile').value) || e88LinkInfo.profile || '';
+      const caps = ((e88LinkInfo.profiles || {})[prof] || {}).capabilities || e88LinkInfo.actions || [];
+      const list = [
+        ['start_pair', '🔘 Ligar/Parear', true], ['takeoff', 'Decolar', true], ['land', 'Pousar', true], ['hover', 'Pairar', true],
+        ['rtl', 'RTL', true], ['emergency_stop', 'Emergência', true],
+        ['calibrate_gyro', 'Calib. Giro', caps.includes('calibrate_gyro')],
+        ['headless_toggle', 'Headless', caps.includes('headless') || caps.includes('headless_on')],
+        ['camera_toggle', 'Câmera', caps.includes('camera_front') || caps.includes('camera_bottom')],
+        ['flip', 'Flip', caps.includes('flip')],
+        ['altitude_toggle', 'Alt. hold', caps.includes('altitude_hold_on') || caps.includes('altitude_hold')],
+        ['stop_flight', 'Stop flight', caps.includes('stop_flight')],
+      ];
+      list.forEach(([id, label, show]) => {
+        if (!show) return;
+        const b = document.createElement('button'); b.textContent = label; b.title = 'Ação ' + id;
+        if (id === 'emergency_stop') b.className = 'err';
+        else if (id === 'start_pair' || id === 'takeoff' || id === 'land') b.className = 'ok';
+        b.onclick = () => e88Action(id); host.appendChild(b);
+      });
+    }
+    async function e88LoadLinkStatus() {
+      try {
+        const r = await fetch(`${apiBase()}/api/e88/native/status`); if (!r.ok) return;
+        const s = await r.json(), c = s.config || {};
+        e88LinkInfo = { enabled: !!c.enabled, profile: c.profile, actions: s.actions || [], profiles: s.profiles || {} };
+        if ($('e88Profile') && c.profile && document.activeElement !== $('e88Profile')) $('e88Profile').value = c.profile;
+        if ($('e88Host') && c.host && document.activeElement !== $('e88Host')) $('e88Host').value = c.host;
+        if ($('e88Port') && c.port && document.activeElement !== $('e88Port')) $('e88Port').value = c.port;
+        if ($('e88Gear') && c.gear) $('e88Gear').value = String(c.gear);
+        if ($('e88AllowFlight')) $('e88AllowFlight').checked = !!c.allow_flight_commands;
+        if ($('e88Deadman')) $('e88Deadman').checked = c.deadman !== false;
+        const spec = (s.profiles || {})[($('e88Profile') && $('e88Profile').value) || c.profile] || {};
+        if ($('e88LinkStatus')) {
+          $('e88LinkStatus').textContent = e88LinkInfo.enabled
+            ? `LIGADO · ${c.profile} → ${c.host}:${c.port} (${(s.stats && s.stats.tx) || 0} tx)`
+            : `desligado · ${c.profile || '--'} (${spec.label || ''})`;
+        }
+        e88RenderActions();
+      } catch {}
+    }
+    function e88UpdateProfileFields() {
+      const spec = (e88LinkInfo.profiles || {})[($('e88Profile') || {}).value] || {};
+      if (spec.host && $('e88Host')) $('e88Host').value = spec.host;
+      if (spec.port && $('e88Port')) $('e88Port').value = spec.port;
+    }
+    function e88Init() {
+      e88Bindings = e88DefaultBindings(); e88RenderBinds();
+      e88LoadBindingsFromDb().then(b => { e88Bindings = b; e88RenderBinds(); });
+      e88BindStick('e88StickL', 'e88KnobL', 'L');
+      e88BindStick('e88StickR', 'e88KnobR', 'R');
+      if ($('e88Profile')) $('e88Profile').onchange = () => { e88UpdateProfileFields(); e88RenderActions(); };
+      if ($('e88LinkConnect')) $('e88LinkConnect').onclick = async () => {
+        const body = {
+          enabled: true, profile: $('e88Profile').value, host: ($('e88Host').value || '').trim(),
+          port: Number($('e88Port').value || 7099), gear: Number($('e88Gear').value || 1),
+          deadman: !!$('e88Deadman').checked, allow_flight_commands: !!$('e88AllowFlight').checked,
+        };
+        const r = await postApi('/api/e88/native/config', body);
+        if (r.ok) { if (typeof log === 'function') log(`Link E88 ligado (${body.profile} → ${body.host}:${body.port})`, 'INFO'); }
+        else if (typeof log === 'function') log('Falha ao ligar link E88: ' + ((r.data && (r.data.detail || r.data.error)) || r.status), 'ERR');
+        await e88LoadLinkStatus();
+      };
+      if ($('e88LinkDisconnect')) $('e88LinkDisconnect').onclick = async () => {
+        await postApi('/api/e88/native/stop', {});
+        await e88LoadLinkStatus();
+        if (typeof log === 'function') log('Link E88 desligado', 'INFO');
+      };
+      if ($('e88BindReset')) $('e88BindReset').onclick = async () => {
+        e88Bindings = e88DefaultBindings(); e88Record = null; e88RenderBinds();
+        await e88SaveBindings();
+      };
+      if ($('e88TestNeutral')) $('e88TestNeutral').onclick = async () => {
+        e88ReleasePointers(); e88KeysDown.clear();
+        await postApi('/api/rc', { roll: 0, pitch: 0, throttle: 0, yaw: 0 });
+        e88LastSent = { t: Date.now(), vec: { roll: 0, pitch: 0, throttle: 0, yaw: 0 }, wasActive: false };
+        e88SetSend('neutro enviado');
+      };
+      e88LoadLinkStatus();
+      setInterval(e88LoadLinkStatus, 3000);
+      setInterval(e88Poll, 50);
+    }
+    e88Init();
 
     // Leaflet 2D Map
     const map = L.map('map2d').setView([state.gps.lat, state.gps.lon], 16);
@@ -1389,6 +1814,36 @@
     if ($('btnHover')) $('btnHover').onclick = async () => { cmdLog(await postApi('/api/hover', {}), 'Pairar'); };
     if ($('btnLand')) $('btnLand').onclick = async () => { cmdLog(await postApi('/api/land', {}), 'Pousar'); };
     if ($('btnEmergency')) $('btnEmergency').onclick = async () => { cmdLog(await postApi('/api/emergency_stop', {}), 'EMERGÊNCIA'); };
+    // Iniciar/parear (botão do controle) + direcional na tela (pulso com retorno ao neutro).
+    async function rcPulse(axis, direction, label) {
+      const r = await postApi('/api/rc/pulse', { axis, direction, value: 0.35, duration_ms: 600 });
+      const d = r.data || {};
+      if (!r.ok || d.accepted === false) {
+        const why = (d.reason === 'requires_armed_free_mode') ? 'clique primeiro em Ligar / Parear' : (d.detail || d.reason || 'sem link');
+        if ($('startHint')) $('startHint').innerHTML = `<div class="k">Direcional</div><div class="v">${label}: ${why}</div>`;
+        log(`Direcional ${label}: ${why}`, 'WARN');
+      } else {
+        if ($('startHint')) $('startHint').innerHTML = `<div class="k">Direcional</div><div class="v">${label} (0,6 s) → neutro</div>`;
+        log(`Direcional: ${label}`, 'INFO');
+      }
+    }
+    if ($('btnStartDrone')) $('btnStartDrone').onclick = async () => {
+      const r = await postApi('/api/start', {});
+      const d = r.data || {};
+      if (r.ok && d.ok) {
+        if ($('startHint')) $('startHint').innerHTML = `<div class="k">Início</div><div class="v">Pareado/armado (${d.mode}) — agora ▲ Subir</div>`;
+        log(`Ligar/Parear OK: armado=${d.armed} modo=${d.mode}` + (d.native ? ` · nativo=${d.native.ok ? 'ok' : d.native.error}` : '') + (d.sent_to_drone ? ' · enviado ao drone' : ' · sem drone falando em UDP'), 'INFO');
+      } else cmdLog(r, 'Ligar/Parear');
+    };
+    if ($('btnThrUp')) $('btnThrUp').onclick = () => rcPulse('throttle', 'up', 'Subir');
+    if ($('btnThrDown')) $('btnThrDown').onclick = () => rcPulse('throttle', 'down', 'Descer');
+    if ($('btnYawLeft')) $('btnYawLeft').onclick = () => rcPulse('yaw', 'left', 'Girar à esquerda');
+    if ($('btnYawRight')) $('btnYawRight').onclick = () => rcPulse('yaw', 'right', 'Girar à direita');
+    if ($('btnPitchFwd')) $('btnPitchFwd').onclick = () => rcPulse('pitch', 'up', 'Frente');
+    if ($('btnPitchBack')) $('btnPitchBack').onclick = () => rcPulse('pitch', 'down', 'Trás');
+    if ($('btnRollLeft')) $('btnRollLeft').onclick = () => rcPulse('roll', 'left', 'Lado esquerdo');
+    if ($('btnRollRight')) $('btnRollRight').onclick = () => rcPulse('roll', 'right', 'Lado direito');
+    if ($('btnRcNeutral')) $('btnRcNeutral').onclick = async () => { const r = await postApi('/api/rc', { throttle: 0, yaw: 0, pitch: 0, roll: 0 }); log('Direcional neutro', 'INFO'); };
 
     // Cloud & Faces toggles
     $('btnToggleCloud').onclick = () => {
@@ -2796,6 +3251,8 @@
     }
 
     function pollPs2Gamepad() {
+      // Quando a aba Controle E88 está ativa, o gamepad pertence ao controle E88 (sem conflito).
+      if (window.__e88RemoteActive) return;
       const pads = navigator.getGamepads ? navigator.getGamepads() : [];
       const gp = pads ? Array.from(pads).find(Boolean) : null;
       const stateEl = $('ps2State');

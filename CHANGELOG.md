@@ -1,5 +1,12 @@
 # Changelog — E88 GCS Pro
 
+## 0.9.15 (2026-12-22)
+
+- Aba "Controle E88": 2 sticks virtuais (throttle/yaw e pitch/roll), botoes de acao do protocolo nativo, configuracao do link (perfil/host/porta/gear/deadman/allow_flight) e mapeamento de teclado e gamepad por funcao.
+- Mapeamento teclado/gamepad persistido no banco (SQLite kv_store `e88_remote_bindings`; GET/POST /api/e88/remote/bindings), nao no navegador.
+- Ligar/Parear (POST /api/start) simula o botao do controle com luzes piscando (arm+FREE JSON + sequencia nativa unlock/calibrate_gyro/altitude_hold conforme perfil); direcional na tela via POST /api/rc/pulse (pulso 0,6 s -> neutro) e botoes no painel de missao.
+- POST /api/rc alimenta tambem o link nativo E88 quando habilitado.
+
 ## 0.9.14 (2026-12-22)
 
 - Ciclo completo de comandos na base: /api/takeoff (exige ARM), /api/land, /api/hover, /api/rtl, /api/emergency_stop, /api/scan/stop; botoes Decolar/Pairar/Pousar/Emergencia no painel + acoes PS2; GET /api/commands com o catalogo (do arm ao pouso).

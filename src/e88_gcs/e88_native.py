@@ -387,6 +387,37 @@ class E88NativeLink:
             return {"ok": True, "action": action, "kind": kind, "profile": prof,
                     "duration_ms": int(enc.get("duration_ms", 320))}
 
+    def start_sequence(self) -> dict[str, Any]:
+        """Sequencia de 'ligar/parear' (simula o botao do controle com as luzes piscando):
+        perfil wifi8 -> entra em controle Wi-Fi + unlock + calibracao de giro + altitude hold;
+        gl21 -> calibrar giro + altitude hold; legacy9 -> calibrar giro. Retorna os passos."""
+        with self._lock:
+            if not self.config.get("enabled"):
+                return {"ok": False, "error": "native_link_disabled", "steps": []}
+            prof = str(self.config["profile"])
+            spec = PROFILE_SPECS.get(prof, {})
+            caps = spec.get("capabilities") or []
+            seq: list[str] = []
+            if "enter_wifi_control" in caps:
+                seq.append("enter_wifi_control")
+            if "unlock" in caps:
+                seq.append("unlock")
+            if "calibrate_gyro" in caps:
+                seq.append("calibrate_gyro")
+            if prof == "e88pro_7099_gl21" and "altitude_hold_on" in caps:
+                seq.append("altitude_hold_on")
+        steps: list[dict[str, Any]] = []
+        for act in seq:
+            res = self.action(act)
+            steps.append({"action": act, **res})
+            if res.get("ok") and res.get("kind") in ("control_flag", "control_flags", "control_command"):
+                time.sleep(float(res.get("duration_ms", 320)) / 1000.0 + 0.12)
+            elif res.get("ok"):
+                time.sleep(0.05)
+        ok = all(s.get("ok") for s in steps) if steps else True
+        return {"ok": ok, "profile": prof, "steps": steps,
+                "note": "iguais aos flags do controle; depois use o direcional (throttle para cima) para decolar"}
+
     def _send_special_locked(self, payload: bytes, port: int | None = None) -> bool:
         if self._sock is None:
             return False

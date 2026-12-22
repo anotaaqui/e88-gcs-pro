@@ -1,4 +1,12 @@
-# E88 GCS Pro v49 (0.9.14)
+# E88 GCS Pro v49 (0.9.15)
+
+## 0.9.15 — Aba “Controle E88” simulado (sticks + botões + teclado/gamepad no banco) e Ligar/Parear
+
+- **Aba Controle E88** no painel Controle & Subsistemas: dois sticks virtuais (arrastar com mouse/toque; esq = Throttle/Yaw, dir = Pitch/Roll), botões de ação do protocolo (🔘 Ligar/Parear, Decolar, Pousar, Pairar, RTL, Emergência, Calib. Giro, Headless, Câmera, Flip, Alt. hold, Stop flight — habilitados conforme o perfil/capabilities) e configuração do link nativo (perfil/host/porta/gear/deadman/permitir voo).
+- **Teclado e gamepad remapeáveis por função**, salvos no **banco SQLite** (`kv_store` chave `e88_remote_bindings`; `GET/POST /api/e88/remote/bindings`), não no navegador. Padrão teclado: W/S throttle, A/D yaw, setas pitch/roll, 1 Ligar/Parear, 2 Decolar, 3 Pousar, 4 Pairar, E Emergência, G Calib. Giro, H Headless, C Câmera, F Flip, T Alt. hold, X Stop flight, R RTL. Padrão gamepad: stick esq throttle/yaw, stick dir pitch/roll, Start=9 Ligar/Parear, △=3 Decolar, ✕=0 Pousar, ○=1 Pairar, □=2 Emergência, Select=8 Calib. Giro. Botões “Tecla”/“Gamepad” capturam a próxima tecla/botão/eixo. Enquanto a aba E88 está ativa, o gamepad não conflita com o mapeamento PS2.
+- **Ligar/Parear (`POST /api/start`)**: simula o botão do controle com as luzes piscando — arma + modo FREE no link JSON e executa a sequência do perfil nativo (wifi8: entrar em controle Wi-Fi + unlock + calibrar giro; gl21: calibrar giro + altitude hold; legacy9: calibrar giro). Depois é só empurrar o direcional para cima (stick ou botão ▲ Subir / tecla W / stick esquerdo p/ cima) para decolar.
+- **Direcional na tela (`POST /api/rc/pulse`)**: botões ▲ Subir, ▼ Descer, ↺/↻ Yaw, ⬆/⬇ Pitch, ◀/▶ Roll seguram o eixo por 0,6 s e voltam ao neutro; painel de missão ganhou botões Decolar/Pairar/Pousar/Emergência e bloco “Iniciar / Direcional”.
+- `POST /api/rc` agora também alimenta o link nativo E88 quando habilitado (e garante neutro se o RC for rejeitado por não estar armado).
 
 ## 0.9.14 — Ciclo completo de comandos (arm → decolar → voo → pousar/emergência) + protocolo nativo E88
 

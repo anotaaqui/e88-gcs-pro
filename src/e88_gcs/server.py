@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import os
+import threading
 import time
 from pathlib import Path
 
@@ -56,7 +57,7 @@ WEB_HTML = BASE_DIR / "web" / "e88_gcs_pro.html"
 DATA_DIR = Path(os.environ.get("E88_GCS_DATA_DIR", str(BASE_DIR / "data")))
 OTA_DIR = DATA_DIR / "ota"
 
-app = FastAPI(title="E88 GCS Pro Backend", version="0.9.14")
+app = FastAPI(title="E88 GCS Pro Backend", version="0.9.15")
 
 # Token opcional de LAN: se E88_GCS_TOKEN estiver definido, mutações exigem
 # header X-GCS-Token. Sem a variável, comportamento atual (LAN confiável).
@@ -1595,6 +1596,101 @@ def api_scan_stop() -> dict:
     return {"ok": True, "cmd": "scan_stop", **_link(sent)}
 
 
+@app.post("/api/start")
+def api_start() -> dict:
+    """Ligar/parear o drone (simula o botao do controle com as luzes piscando):
+    arma + modo FREE no link JSON e roda a sequencia do perfil no link nativo (unlock/giro/hold)."""
+    controller.set_arm(True)
+    controller.set_mode(FlightMode.FREE)
+    sent_arm = udp_receiver.send_to_drone({"cmd": "arm", "arm": True})
+    sent_mode = udp_receiver.send_to_drone({"cmd": "mode", "mode": "FREE"})
+    native = None
+    if e88_native.status()["config"].get("enabled"):
+        native = e88_native.start_sequence()
+    return {"ok": True, "armed": True, "mode": "FREE",
+            "sent_arm": bool(sent_arm), "sent_mode": bool(sent_mode),
+            **_link(sent_arm or sent_mode), "native": native,
+            "hint": "agora use o direcional (throttle para cima) para decolar"}
+
+
+class RcPulseRequest(BaseModel):
+    axis: str = Field(..., pattern="^(throttle|yaw|pitch|roll)$")
+    direction: str = Field(..., pattern="^(up|down|left|right)$")
+    value: float = Field(0.35, ge=0.05, le=1.0)
+    duration_ms: int = Field(600, ge=80, le=4000)
+
+
+_app_pulse_timer: threading.Timer | None = None
+
+
+def _rc_pulse_release() -> None:
+    try:
+        rc = RcSetpoint()
+        controller.set_rc(rc)
+        udp_receiver.send_to_drone({"cmd": "rc", **rc.model_dump()})
+    except Exception:
+        pass
+    try:
+        if e88_native.status()["config"].get("enabled"):
+            e88_native.set_rc(0.0, 0.0, 0.0, 0.0)
+    except Exception:
+        pass
+
+
+@app.post("/api/rc/pulse")
+def api_rc_pulse(req: RcPulseRequest) -> dict:
+    """Pulso de eixo do direcional na tela (simula empurrar e soltar o stick):
+    segura o valor por duration_ms e volta ao neutro. Vai p/ link JSON e nativo (se ligado)."""
+    global _app_pulse_timer
+    sign = -1.0 if req.direction in ("down", "left") else 1.0
+    vals = {"throttle": 0.0, "yaw": 0.0, "pitch": 0.0, "roll": 0.0}
+    vals[req.axis] = sign * float(req.value)
+    rc = RcSetpoint(**vals)
+    res = controller.set_rc(rc)
+    sent = False
+    if res.get("accepted"):
+        sent = udp_receiver.send_to_drone({"cmd": "rc", **rc.model_dump()})
+    native_rc = None
+    if e88_native.status()["config"].get("enabled"):
+        native_rc = e88_native.set_rc(vals["roll"], vals["pitch"], vals["throttle"], vals["yaw"])
+    if _app_pulse_timer is not None:
+        try:
+            _app_pulse_timer.cancel()
+        except Exception:
+            pass
+    _app_pulse_timer = threading.Timer(float(req.duration_ms) / 1000.0, _rc_pulse_release)
+    _app_pulse_timer.daemon = True
+    _app_pulse_timer.start()
+    accepted = bool(res.get("accepted") or (native_rc and native_rc.get("ok")))
+    return {"ok": accepted, "accepted": bool(res.get("accepted")), "rc": rc.model_dump(),
+            "duration_ms": req.duration_ms, "sent_to_drone": bool(sent),
+            "native_rc": native_rc, **_link(sent),
+            "reason": res.get("reason") if not res.get("accepted") else None}
+
+
+class E88RemoteBindingsRequest(BaseModel):
+    bindings: dict[str, dict[str, str]] = Field(default_factory=dict)
+
+
+@app.get("/api/e88/remote/bindings")
+def api_e88_remote_bindings_get() -> dict:
+    """Vinculos de teclado/gamepad do Controle E88 persistidos no banco (kv_store)."""
+    saved = db.get_kv("e88_remote_bindings")
+    ok = isinstance(saved, dict)
+    return {"ok": True, "persisted": ok, "bindings": saved if ok else {}}
+
+
+@app.post("/api/e88/remote/bindings")
+def api_e88_remote_bindings_set(req: E88RemoteBindingsRequest) -> dict:
+    clean: dict[str, dict[str, str]] = {}
+    for act, b in (req.bindings or {}).items():
+        if not isinstance(b, dict):
+            continue
+        clean[str(act)] = {"key": str(b.get("key") or ""), "gp": str(b.get("gp") or "")}
+    db.set_kv("e88_remote_bindings", clean)
+    return {"ok": True, "persisted": True, "count": len(clean), "bindings": clean}
+
+
 class E88NativeConfigRequest(BaseModel):
     enabled: bool | None = None
     profile: str | None = None
@@ -1685,6 +1781,9 @@ def _command_catalog() -> list[dict[str, Any]]:
         {"id": "motor_start_all", "phase": "preflight", "label": "Motor start all (bancada)", "method": "POST", "endpoint": "/api/motor/start_all", "body": {"throttle": 0.15}, "udp": {"cmd": "motor_start_all", "throttle": 0.15}},
         {"id": "c3_serial_connect", "phase": "preflight", "label": "Conectar ESP32-C3 (USB serial)", "method": "POST", "endpoint": "/api/c3/serial/connect", "body": {"port": "COM6", "baudrate": 115200}, "udp": None},
         {"id": "s3_sync_map", "phase": "preflight", "label": "Enviar mapa ao S3 (C3)", "method": "POST", "endpoint": "/api/s3/sync-map", "body": {"max_anchors": 48, "max_fingerprints": 64, "waypoints": []}, "udp": None},
+        # ligar/parear (como botao do controle com luzes piscando)
+        {"id": "start", "phase": "preflight", "label": "Ligar/Parear (botão do controle)", "method": "POST", "endpoint": "/api/start", "body": {}, "udp": {"cmd": "arm", "arm": True}, "native_action": "unlock/calibrate_gyro (sequência do perfil)"},
+        {"id": "rc_pulse", "phase": "flight", "label": "Direcional na tela (throttle/yaw/pitch/roll)", "method": "POST", "endpoint": "/api/rc/pulse", "body": {"axis": "throttle", "direction": "up", "value": 0.35, "duration_ms": 600}, "udp": {"cmd": "rc", "throttle": 0.35}},
         # decolagem
         {"id": "takeoff", "phase": "takeoff", "label": "Decolar (exige ARM)", "method": "POST", "endpoint": "/api/takeoff", "body": {"alt_m": 1.5}, "udp": {"cmd": "takeoff", "alt_m": 1.5}, "native_action": "takeoff"},
         {"id": "hover", "phase": "takeoff", "label": "Pairar (hover)", "method": "POST", "endpoint": "/api/hover", "body": {}, "udp": {"cmd": "hover"}, "native_action": "altitude_hold_on"},
@@ -1835,7 +1934,16 @@ def api_rc(req: RcSetpoint) -> dict:
     sent = False
     if res.get("accepted"):
         sent = udp_receiver.send_to_drone({"cmd": "rc", **req.model_dump()})
-    return {**res, **_link(sent)}
+    native_rc = None
+    if e88_native.status()["config"].get("enabled"):
+        if res.get("accepted"):
+            native_rc = e88_native.set_rc(req.roll, req.pitch, req.throttle, req.yaw)
+        else:
+            e88_native.set_rc(0.0, 0.0, 0.0, 0.0)  # garante neutro se o RC foi rejeitado
+    out = {**res, **_link(sent)}
+    if native_rc is not None:
+        out["native_rc"] = native_rc
+    return out
 
 
 @app.post("/api/scan/step")

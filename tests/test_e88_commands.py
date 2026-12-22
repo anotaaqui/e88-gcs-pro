@@ -58,7 +58,7 @@ def test_catalog_and_lifecycle_endpoints():
     with TestClient(app) as client:
         cat = client.get("/api/commands").json()
         ids = {c["id"] for c in cat["commands"]}
-        for need in ("arm", "takeoff", "land", "hover", "rtl", "emergency_stop", "rc",
+        for need in ("arm", "start", "rc_pulse", "takeoff", "land", "hover", "rtl", "emergency_stop", "rc",
                      "mode_free", "route_upload", "route_start", "scan_step", "scan_stop",
                      "motor_stop_all", "e88_native_action"):
             assert need in ids, need
@@ -79,6 +79,15 @@ def test_catalog_and_lifecycle_endpoints():
         assert e["armed"] is False and e["mode"] == "IDLE"
         assert client.post("/api/scan/stop").json()["cmd"] == "scan_stop"
 
+        # ligar/parear (botao do controle) + direcional (pulso com retorno ao neutro)
+        st = client.post("/api/start", json={}).json()
+        assert st["ok"] and st["armed"] is True and st["mode"] == "FREE"
+        up = client.post("/api/rc/pulse", json={"axis": "throttle", "direction": "up", "value": 0.35, "duration_ms": 120})
+        assert up.status_code == 200 and up.json()["accepted"] is True
+        time.sleep(0.25)
+        from e88_gcs.server import controller as _ctrl
+        assert _ctrl.state.last_rc.throttle == 0.0  # voltou ao neutro
+
         # nativo: desligado = 409; habilitado + permite voo = 200
         assert client.post("/api/e88/native/action", json={"action": "takeoff"}).status_code == 409
         cfg = client.post("/api/e88/native/config", json={
@@ -92,3 +101,35 @@ def test_catalog_and_lifecycle_endpoints():
         assert rc2.status_code == 200
         stop = client.post("/api/e88/native/stop")
         assert stop.status_code == 200 and stop.json()["config"]["enabled"] is False
+
+
+def test_start_with_native_sequence_and_rc_feeds_native():
+    with TestClient(app) as client:
+        client.post("/api/arm", json={"arm": False})
+        cfg = client.post("/api/e88/native/config", json={
+            "enabled": True, "profile": "wifi_8k_8090", "host": "127.0.0.1", "port": 1,
+            "allow_flight_commands": True, "rate_hz": 25,
+        }).json()
+        assert cfg["config"]["profile"] == "wifi_8k_8090"
+        st = client.post("/api/start", json={}).json()
+        assert st["ok"] and st["armed"] and st["native"]["ok"]
+        steps = [s["action"] for s in st["native"]["steps"]]
+        assert "unlock" in steps and "calibrate_gyro" in steps and "enter_wifi_control" in steps
+        rc = client.post("/api/rc", json={"throttle": 0.2, "yaw": 0.0, "pitch": 0.0, "roll": 0.0})
+        assert rc.status_code == 200 and rc.json()["accepted"] is True and rc.json().get("native_rc", {}).get("ok") is True
+        client.post("/api/e88/native/stop")
+
+
+def test_remote_bindings_persist_in_db():
+    with TestClient(app) as client:
+        saved = client.post("/api/e88/remote/bindings", json={"bindings": {
+            "throttle_up": {"key": "KeyI", "gp": "axis:1-"},
+            "start_pair": {"key": "Enter", "gp": "btn:9"},
+        }}).json()
+        assert saved["ok"] and saved["persisted"] and saved["count"] == 2
+        got = client.get("/api/e88/remote/bindings").json()
+        assert got["persisted"] is True
+        assert got["bindings"]["throttle_up"]["key"] == "KeyI"
+        assert got["bindings"]["start_pair"]["gp"] == "btn:9"
+        from e88_gcs.server import db as _db
+        assert _db.get_kv("e88_remote_bindings")["start_pair"]["key"] == "Enter"

@@ -174,7 +174,15 @@ static void handleCommand(const char* buf, IPAddress from, uint16_t fromPort) {
   bool ok = true;
   const char* reason = "ok";
 
-  if (strcmp(cmd, "arm") == 0) {
+  if (strcmp(cmd, "start") == 0 || strcmp(cmd, "unlock") == 0) {
+    // ligar/parear (simula o botao do controle): arma e entra em modo manual
+    g_armed = true;
+    snprintf(g_mode, sizeof(g_mode), "FREE");
+    g_scan_active = false;
+    resetManual();
+  } else if (strcmp(cmd, "lock") == 0) {
+    resetManual();
+  } else if (strcmp(cmd, "arm") == 0) {
     bool v = true;
     json_get_bool(buf, "arm", &v);
     g_armed = v;
