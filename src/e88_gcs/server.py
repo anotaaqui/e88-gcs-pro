@@ -57,7 +57,7 @@ WEB_HTML = BASE_DIR / "web" / "e88_gcs_pro.html"
 DATA_DIR = Path(os.environ.get("E88_GCS_DATA_DIR", str(BASE_DIR / "data")))
 OTA_DIR = DATA_DIR / "ota"
 
-app = FastAPI(title="E88 GCS Pro Backend", version="0.9.16")
+app = FastAPI(title="E88 GCS Pro Backend", version="0.9.18")
 
 # Token opcional de LAN: se E88_GCS_TOKEN estiver definido, mutações exigem
 # header X-GCS-Token. Sem a variável, comportamento atual (LAN confiável).
@@ -151,11 +151,58 @@ _follow_snap_state: str = "off"
 _last_depth_frame_ts: float = 0.0
 topology = TopologyBridgeManager()
 
+_c3_bridge_status: dict[str, Any] = {}
+
+
 def _on_c3_serial_packet(pkt: dict[str, Any]) -> None:
+    global _c3_bridge_status
     norm = topology.ingest_c3_uplink(pkt)
-    if norm.get("type") == "wifi_scan":
-        beacons = (norm.get("payload") or {}).get("beacons") or []
-        pos = (norm.get("payload") or {}).get("pos") or {}
+    typ = norm.get("type")
+    payload = norm.get("payload") or {}
+    topology.mark_link("base_to_c3", True, f"serial_rx:{typ}")
+    if typ == "bridge_status" and isinstance(payload, dict):
+        _c3_bridge_status = dict(payload)
+        topology.mark_link("base_to_c3", True, f"bridge:{payload.get('mode','?')}:{payload.get('state','?')}")
+    elif typ == "udp_rx" and isinstance(payload, dict):
+        # Resposta/telemetria do drone vinda pelo bridge C3 (transporte opcional "c3").
+        try:
+            raw = bytes.fromhex(str(payload.get("hex") or ""))
+            if raw:
+                e88_native.feed_udp_rx(raw, str(payload.get("from") or "c3_bridge"))
+        except Exception:
+            pass
+    elif typ == "video_rx" and isinstance(payload, dict):
+        # Video/fluxo do drone pelo bridge C3: reaproveita o parser da base (JPEG cru,
+        # E88F fragmentado ou telemetria JSON) exatamente como se tivesse chegado por UDP.
+        try:
+            raw = bytes.fromhex(str(payload.get("hex") or ""))
+            if raw:
+                fr = str(payload.get("from") or "192.168.4.1:0")
+                host, _, port_s = fr.partition(":")
+                addr2 = (host or "192.168.4.1", int(port_s) if port_s.isdigit() else 0)
+                udp_receiver.handle_datagram(raw, addr2)
+                topology.mark_link("e88_to_base_video", True, f"c3_bridge bytes={len(raw)}")
+        except Exception:
+            pass
+    elif typ == "telemetry" and isinstance(payload, dict):
+        # Telemetria vinda do S3 (ou sintetica de bancada do C3) via USB/NDJSON:
+        # alimenta o mesmo controller/EKF que a telemetria UDP.
+        try:
+            frame = TelemetryFrame(**payload)
+            controller.ingest_telemetry(frame)
+            topology.mark_link("c3_to_s3", True, f"telemetry_usb {frame.chip} {frame.fw_version}")
+            controller.dynamic_dirty = True
+            if _main_loop is not None and not _main_loop.is_closed():
+                asyncio.run_coroutine_threadsafe(
+                    _broadcast_json({"type": "status", "source": "c3_serial",
+                                     "status": controller.status_payload()}),
+                    _main_loop,
+                )
+        except Exception:
+            pass
+    elif typ == "wifi_scan":
+        beacons = (payload.get("beacons") or [])
+        pos = (payload.get("pos") or {})
         if beacons:
             wifi_soop.ingest_scan(
                 beacons,
@@ -171,6 +218,8 @@ c3_serial = Esp32C3SerialBridge(on_packet=_on_c3_serial_packet)
 # Link UDP nativo E88 (frames binarios legacy9/gl21/wifi8): desligado ate o operador
 # selecionar o perfil confirmado e habilitar (allow_flight_commands explicito).
 e88_native = E88NativeLink()
+# Transporte opcional "c3": frames nativos saem pelo USB do ESP32-C3 bridge (udp_tx).
+e88_native.set_tx_callback(lambda payload, _port: c3_serial.send_packet({"type": "udp_tx", "hex": payload.hex()}))
 
 # Hydrate state from SQLite on startup
 for _w in db.list_wifi_anchors():
@@ -1703,6 +1752,7 @@ class E88NativeConfigRequest(BaseModel):
     allow_flight_commands: bool | None = None
     camera_front_code: int | None = None
     camera_bottom_code: int | None = None
+    transport: str | None = Field(default=None, pattern="^(udp|c3)$")
 
 
 class E88NativeRcRequest(BaseModel):
@@ -2782,7 +2832,37 @@ def _flush_c3_outbox_serial() -> int:
 
 @app.get("/api/c3/serial/ports")
 def api_c3_serial_ports() -> dict:
-    return {"ok": True, "ports": Esp32C3SerialBridge.available_ports(), "status": c3_serial.status()}
+    return {"ok": True, "ports": Esp32C3SerialBridge.available_ports(), "status": c3_serial.status(),
+            "bridge": dict(_c3_bridge_status)}
+
+
+class C3BridgeConfigRequest(BaseModel):
+    ssid: str
+    pass_: str | None = Field(default=None, alias="pass")
+    host: str | None = None
+    port: int | None = None
+    video_port: int = Field(8888, ge=1, le=65535)
+
+    model_config = {"populate_by_name": True}
+
+
+@app.get("/api/c3/bridge/status")
+def api_c3_bridge_status() -> dict:
+    return {"ok": True, "bridge": dict(_c3_bridge_status), "serial": c3_serial.status(),
+            "transport": e88_native.status()["config"].get("transport", "udp")}
+
+
+@app.post("/api/c3/bridge/config")
+def api_c3_bridge_config(req: C3BridgeConfigRequest) -> dict:
+    """Configura o bridge opcional do ESP32-C3 (Wi-Fi do drone + porta de video)."""
+    if not c3_serial.connected:
+        raise HTTPException(status_code=409, detail="c3_serial_not_connected")
+    cfg = e88_native.status()["config"]
+    pkt = {"type": "bridge_config", "ssid": req.ssid, "pass": req.pass_ or "",
+           "host": req.host or cfg.get("host"), "port": int(req.port or cfg.get("port") or 7099),
+           "video_port": int(req.video_port or 8888)}
+    sent = c3_serial.send_packet(pkt)
+    return {"ok": bool(sent), "sent": bool(sent), "packet": pkt, "bridge": dict(_c3_bridge_status)}
 
 @app.post("/api/c3/serial/connect")
 def api_c3_serial_connect(req: C3SerialConnectRequest) -> dict:
@@ -2801,3 +2881,12 @@ def api_c3_serial_disconnect() -> dict:
 def api_c3_serial_flush() -> dict:
     sent = _flush_c3_outbox_serial()
     return {"ok": True, "sent": sent, "pending": len(topology.c3_outbox), "status": c3_serial.status()}
+
+
+@app.post("/api/c3/serial/send")
+def api_c3_serial_send(pkt: dict) -> dict:
+    """Envia uma linha NDJSON arbitraria pela USB ao ESP32-C3 (testes de bancada/relay)."""
+    if not c3_serial.connected:
+        raise HTTPException(status_code=409, detail="c3_serial_not_connected")
+    sent = c3_serial.send_packet(pkt)
+    return {"ok": bool(sent), "sent": bool(sent), "status": c3_serial.status()}

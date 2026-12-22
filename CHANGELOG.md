@@ -1,5 +1,15 @@
 # Changelog — E88 GCS Pro
 
+## 0.9.18 (2026-12-22)
+
+- Controle E88 dividido em duas janelas: "Controle E88 — Simulado" (compacta: sticks + botoes de voo + status) e "Controle E88 — Configuracao & Mapeamento" (perfil/host/transporte/bridge C3/mapeamento teclado-gamepad), com botoes no topo e no proprio controle.
+
+## 0.9.17 (2026-12-22)
+
+- Firmware ESP32-C3 base relay com funcao de teste de telemetria embarcada (telemetry_test enabled=true/false): sintetica 250 ms no formato do S3 e command_ack; nunca liga sozinha; desligou, volta na hora ao relay USB<->UDP. Flash pela COM6 na 183.
+- Base: telemetria NDJSON do C3/S3 (ou da funcao de teste) vira TelemetryFrame e alimenta controller/EKF; POST /api/c3/serial/send; rotina tools/c3_usb_synthetic_test.py.
+- Transporte no link nativo E88: "udp" (padrao, base direto no drone) ou "c3" (opcional, comandos+videos pelo USB do ESP32-C3 bridge quando o S3 estiver ausente); painel Controle E88 com seletor de transporte, Wi-Fi do drone, portas UDP comando/video, conectar bridge e teste de telemetria; endpoints /api/c3/bridge/status e /api/c3/bridge/config; firmware C3 alterna S3 relay <-> bridge E88 automaticamente.
+
 ## 0.9.16 (2026-12-22)
 
 - Controle E88 em painel próprio "Controle E88 — Simulado" (janela do workspace aberta por padrão e em destaque), com botao "Controle E88" na barra superior: GUI do controle com LED de link, 2 joysticks grandes (throttle/yaw e pitch/roll), botoes LIGAR/PAREAR, DECOLAR, POUSAR, EMERGENCIA, Pairar, RTL, Calib., Camera, Headless, Alt. hold, Flip, Stop flight e Neutro; config do link nativo e mapeamento teclado/gamepad no banco.

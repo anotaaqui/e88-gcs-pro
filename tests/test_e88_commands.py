@@ -120,6 +120,70 @@ def test_start_with_native_sequence_and_rc_feeds_native():
         client.post("/api/e88/native/stop")
 
 
+def test_c3_serial_telemetry_feeds_controller():
+    from e88_gcs.server import _on_c3_serial_packet, controller, topology
+    tele = {
+        "type": "telemetry",
+        "payload": {
+            "timestamp_ms": 123456, "dt_s": 0.25, "armed": True, "mode": "HOVER",
+            "fw_version": "bench-c3-test", "chip": "ESP32-C3",
+            "imu": {"roll_deg": 3.5, "pitch_deg": -2.0, "yaw_deg": 91.0,
+                    "gx_rad_s": 0.0, "gy_rad_s": 0.0, "gz_rad_s": 0.05, "alt_m": 2.25},
+            "flow": {"vx_m_s": 0.1, "vy_m_s": -0.1, "quality": 0.8},
+            "gps": None, "ranges": [], "lidar2d": [], "bench": "synthetic_usb",
+        },
+    }
+    _on_c3_serial_packet(tele)
+    assert controller.state.connected is True
+    assert controller.state.armed is True
+    assert controller.state.chip == "ESP32-C3"
+    assert controller.state.fw_version == "bench-c3-test"
+    snap = controller.ekf.snapshot()
+    assert abs(float(snap["alt_m"]) - 2.25) < 1.0
+    assert topology.s3_telemetry.get("chip") == "ESP32-C3"
+    assert topology.links["c3_to_s3"]["ok"] is True
+
+
+def test_native_transport_option_default_udp_and_c3_bridge():
+    from e88_gcs.e88_native import E88NativeLink
+    link = E88NativeLink()
+    assert link.status()["transport"] == "udp"  # padrao: base direto no drone
+    sent = []
+    link.set_tx_callback(lambda payload, port: sent.append((bytes(payload), port)) or True)
+    link.configure(enabled=True, profile="e88pro_7099_legacy9", host="192.168.1.1", port=7099,
+                   allow_flight_commands=True, transport="c3", rate_hz=25)
+    assert link.status()["config"]["transport"] == "c3"
+    res = link.action("takeoff")
+    assert res["ok"]
+    time.sleep(0.15)
+    assert len(sent) > 0 and sent[0][0][0] == 0x03 and sent[0][0][1] == 0x66
+    link.shutdown()
+    # transporte invalido e recusado
+    try:
+        link.configure(transport="wifi")
+        raise AssertionError("deveria recusar transporte invalido")
+    except ValueError:
+        pass
+
+
+def test_c3_bridge_video_and_udp_rx_handlers():
+    import e88_gcs.server as srv
+    jpeg = b"\xff\xd8\xff\xe0" + b"\x00" * 20 + b"\xff\xd9"
+    srv._on_c3_serial_packet({"type": "video_rx", "payload": {"len": len(jpeg), "hex": jpeg.hex(), "from": "192.168.4.1:8888"}})
+    assert srv.udp_receiver.latest_jpeg == jpeg
+    assert srv.topology.links["e88_to_base_video"]["ok"] is True
+    hb = bytes([0x01, 0x01])
+    srv._on_c3_serial_packet({"type": "udp_rx", "payload": {"len": 2, "hex": hb.hex(), "from": "192.168.1.1:7099"}})
+    srv._on_c3_serial_packet({"type": "bridge_status", "payload": {"mode": "e88_bridge", "state": "connected", "ip": "192.168.10.2"}})
+    assert srv._c3_bridge_status.get("mode") == "e88_bridge"
+
+
+def test_c3_bridge_config_requires_serial():
+    with TestClient(app) as client:
+        r = client.post("/api/c3/bridge/config", json={"ssid": "E88-TEST", "pass": "12345678"})
+        assert r.status_code == 409
+
+
 def test_remote_bindings_persist_in_db():
     with TestClient(app) as client:
         saved = client.post("/api/e88/remote/bindings", json={"bindings": {

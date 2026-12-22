@@ -236,7 +236,11 @@ class E88NativeLink:
             "allow_flight_commands": False,
             "camera_front_code": 1,
             "camera_bottom_code": 2,
+            # Transporte: "udp" = base conectada direto no drone (PADRAO);
+            # "c3" = opcional, frames via USB do ESP32-C3 bridge (quando a base nao usa o Wi-Fi do drone).
+            "transport": "udp",
         }
+        self.tx_callback = None  # usado no transporte "c3": envia o datagrama pelo USB do C3
         self._axes = {"roll": 0.0, "pitch": 0.0, "throttle": 0.0, "yaw": 0.0}
         self._last_rc_ts = 0.0
         self._pending: dict[str, Any] | None = None
@@ -273,6 +277,11 @@ class E88NativeLink:
             for k in ("enabled", "deadman", "allow_flight_commands"):
                 if k in kw and kw[k] is not None:
                     cfg[k] = bool(kw[k])
+            if "transport" in kw and kw["transport"] is not None:
+                tr = str(kw["transport"]).strip().lower()
+                if tr not in ("udp", "c3"):
+                    raise ValueError(f"transporte desconhecido: {tr}")
+                cfg["transport"] = tr
             spec = PROFILE_SPECS.get(cfg["profile"], {})
             if spec.get("experimental"):
                 cfg["allow_flight_commands"] = False
@@ -282,15 +291,29 @@ class E88NativeLink:
             cfg["deadman_timeout_ms"] = max(50, min(5000, int(cfg["deadman_timeout_ms"])))
             want_on = bool(cfg["enabled"])
             was_on = bool(self.config.get("enabled"))
+            tr_changed = cfg.get("transport") != self.config.get("transport")
             self.config = cfg
             if want_on and not was_on:
                 self._start_locked()
             elif not want_on and was_on:
                 self._stop_locked()
-            elif want_on and was_on:
-                # destino pode ter mudado; mantem thread
-                pass
+            elif want_on and was_on and tr_changed:
+                self._stop_locked()
+                self._start_locked()
             return self.status()
+
+    def set_tx_callback(self, cb) -> None:
+        """Callback do transporte 'c3': cb(payload_bytes, port) -> bool."""
+        self.tx_callback = cb
+
+    def feed_udp_rx(self, data: bytes, from_addr: str = "") -> dict[str, Any]:
+        """Datagrama recebido do drone via bridge C3 (linha udp_rx do USB)."""
+        with self._lock:
+            prof = str(self.config["profile"])
+            self._stats["rx"] += 1
+            self._stats["last_rx_ts"] = time.time()
+            self._telemetry = {"from": from_addr or "c3_bridge", **decode_telemetry(prof, data)}
+            return dict(self._telemetry)
 
     def _open_socket_locked(self) -> None:
         if self._sock is None:
@@ -300,7 +323,8 @@ class E88NativeLink:
             self._sock = s
 
     def _start_locked(self) -> None:
-        self._open_socket_locked()
+        if str(self.config.get("transport", "udp")) == "udp":
+            self._open_socket_locked()
         self._stop.clear()
         if self._thread is None or not self._thread.is_alive():
             self._thread = threading.Thread(target=self._loop, name="e88-native", daemon=True)
@@ -418,14 +442,29 @@ class E88NativeLink:
         return {"ok": ok, "profile": prof, "steps": steps,
                 "note": "iguais aos flags do controle; depois use o direcional (throttle para cima) para decolar"}
 
-    def _send_special_locked(self, payload: bytes, port: int | None = None) -> bool:
+    def _send_payload_once_locked(self, payload: bytes, port: int | None = None) -> bool:
+        """Envia um datagrama pelo transporte configurado (udp direto ou c3 USB bridge)."""
+        if str(self.config.get("transport", "udp")) == "c3":
+            cb = self.tx_callback
+            if cb is None:
+                self._stats["last_error"] = "c3_tx_callback_ausente"
+                return False
+            try:
+                ok = bool(cb(payload, int(port or self.config["port"])))
+            except Exception as exc:
+                self._stats["last_error"] = str(exc)
+                return False
+            if ok:
+                self._stats["tx"] += 1
+                self._stats["last_tx_ts"] = time.time()
+                self._stats["last_payload_hex"] = payload.hex(" ").upper()
+                self._stats["last_error"] = None
+            return ok
         if self._sock is None:
             return False
         target = (self.config["host"], int(port or self.config["port"]))
         try:
-            for _ in range(3):
-                self._sock.sendto(payload, target)
-                time.sleep(0.03)
+            self._sock.sendto(payload, target)
             self._stats["tx"] += 1
             self._stats["last_tx_ts"] = time.time()
             self._stats["last_payload_hex"] = payload.hex(" ").upper()
@@ -434,6 +473,13 @@ class E88NativeLink:
         except OSError as exc:
             self._stats["last_error"] = str(exc)
             return False
+
+    def _send_special_locked(self, payload: bytes, port: int | None = None) -> bool:
+        ok = False
+        for _ in range(3):
+            ok = self._send_payload_once_locked(payload, port) or ok
+            time.sleep(0.03)
+        return ok
 
     # ---------- loop ----------
     def _build_frame_locked(self, now: float) -> tuple[bytes | None, bool, bool]:
@@ -482,7 +528,9 @@ class E88NativeLink:
     def _loop(self) -> None:
         while not self._stop.is_set():
             with self._lock:
-                if not self.config.get("enabled") or self._sock is None:
+                if not self.config.get("enabled"):
+                    break
+                if str(self.config.get("transport", "udp")) == "udp" and self._sock is None:
                     break
                 now = time.monotonic()
                 prof = str(self.config["profile"])
@@ -509,26 +557,19 @@ class E88NativeLink:
                     if not is_action:
                         self._stats["last_tx_type"] = "rc" if now - self._last_rc_ts < 0.5 else "neutral"
                 if payload is not None:
+                    self._send_payload_once_locked(payload)
+                # recebe respostas/telemetria (no transporte c3 vem pelo udp_rx do USB)
+                if self._sock is not None:
                     try:
-                        target = (self.config["host"], int(self.config["port"]))
-                        self._sock.sendto(payload, target)
-                        self._stats["tx"] += 1
-                        self._stats["last_tx_ts"] = time.time()
-                        self._stats["last_payload_hex"] = payload.hex(" ").upper()
-                        self._stats["last_error"] = None
-                    except OSError as exc:
-                        self._stats["last_error"] = str(exc)
-                # recebe respostas/telemetria
-                try:
-                    while True:
-                        data, addr = self._sock.recvfrom(2048)
-                        self._stats["rx"] += 1
-                        self._stats["last_rx_ts"] = time.time()
-                        self._telemetry = {"from": f"{addr[0]}:{addr[1]}", **decode_telemetry(prof, data)}
-                except BlockingIOError:
-                    pass
-                except OSError:
-                    pass
+                        while True:
+                            data, addr = self._sock.recvfrom(2048)
+                            self._stats["rx"] += 1
+                            self._stats["last_rx_ts"] = time.time()
+                            self._telemetry = {"from": f"{addr[0]}:{addr[1]}", **decode_telemetry(prof, data)}
+                    except BlockingIOError:
+                        pass
+                    except OSError:
+                        pass
                 rate = float(self.config.get("rate_hz", 20))
             self._stop.wait(max(0.01, 1.0 / max(1.0, rate)))
 
@@ -541,6 +582,7 @@ class E88NativeLink:
                 "config": cfg,
                 "profile_spec": {k: v for k, v in spec.items()},
                 "running": bool(self._thread is not None and self._thread.is_alive()),
+                "transport": cfg.get("transport", "udp"),
                 "socket_port": self._sock.getsockname()[1] if self._sock is not None else None,
                 "stats": dict(self._stats),
                 "telemetry": dict(self._telemetry),

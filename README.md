@@ -1,4 +1,16 @@
-# E88 GCS Pro v49 (0.9.16)
+# E88 GCS Pro v49 (0.9.18)
+
+## 0.9.18 — Controle E88 em duas janelas
+
+- **Controle E88 — Simulado** (janela compacta, padrão): só o controle — status/LED do link, 2 joysticks, botões ⏻ LIGAR/PAREAR, ▲ DECOLAR, ▼ POUSAR, ■ EMERGÊNCIA, Pairar/RTL/Calib., Câmera/Headless/Alt. hold/Flip/Stop flight/Neutro e leitura de stick/envio.
+- **Controle E88 — Configuração & Mapeamento** (segunda janela, abre pelo botão ⚙ Config / Mapeamento no controle ou ⚙ E88 Config no topo): perfil/host/porta/gear, transporte (direto da base — padrão — ou bridge C3 USB), Wi-Fi do drone e portas UDP do bridge, conectar C3, teste de telemetria do firmware, lista de vínculos de teclado/gamepad (no banco).
+
+## 0.9.17 — ESP32-C3 base relay com função de teste de telemetria embarcada + telemetria USB na base
+
+- **Firmware `firmware/esp32_c3_base_relay/esp32_c3_base_relay.ino`**: relay USB-CDC NDJSON ↔ UDP 4210 do S3, com a **função de teste de telemetria embutida no próprio firmware** (`telemetryTestToggle`/`telemetryTestStep`), acionada por comando `{"cmd":"telemetry_test","enabled":true}` e desligada por `enabled:false` — nunca liga sozinha e, ao desligar, o C3 volta **imediatamente** à função de relay. Enquanto ligada, emite telemetria sintética NDJSON (250 ms, mesmo formato do S3: timestamp_ms/dt_s/armed/mode/imu/flow/gps/ranges) e responde comandos com `command_ack` (`bench_sim`). Sem S3, o C3 fica em relay aguardando o AP `E88-S3-SYNC`.
+- **Base**: `_on_c3_serial_packet` agora converte `telemetry` vindo do C3 (S3 real ou função de teste) em `TelemetryFrame` e alimenta o controller/EKF (status conectado, chip, firmware, altitude/atitude/rumo); `POST /api/c3/serial/send` envia uma linha NDJSON qualquer ao C3 (usado para chamar `telemetry_test`).
+- **Rotina de teste**: `tools/c3_usb_synthetic_test.py --base http://192.168.1.183:8080 --port COM6` conecta a serial, chama `telemetry_test` ON, valida ~10 s de quadros (conectado, chip ESP32-C3, altitude/rumo variando, rx do C3, s3_telemetry na topologia, envio de `arm` com ack), desliga a função (`enabled:false`) e confirma que o C3 segue conectado em modo relay.
+- **Bridge C3 opcional (quando o S3 estiver ausente) vs base direta (padrão):** o link nativo E88 ganhou `transport: "udp"` (padrão — base conectada direto no Wi-Fi do drone e mandando UDP) e `"c3"` (opcional — comandos e vídeo pelo USB do ESP32-C3 bridge). No painel Controle E88: seletor **Transporte dos comandos**, campos do Wi-Fi do drone (SSID/senha), portas UDP de comando e vídeo, botão **Conectar C3 ao Wi-Fi do drone** (`POST /api/c3/bridge/config`) e **Teste telemetria C3** (chama a função `telemetry_test` do firmware). O C3 conecta no AP do S3 quando presente; ausente, vira bridge no AP do drone: `udp_tx`/`udp_rx` (hex) para comandos e respostas e `video_rx` para vídeo (o parser da base trata JPEG/E88F/telemetria como se viesse por UDP). Endpoints `GET /api/c3/bridge/status`, `POST /api/c3/bridge/config`.
 
 ## 0.9.16 — Painel próprio “Controle E88” com a GUI do controle
 

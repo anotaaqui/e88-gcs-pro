@@ -196,11 +196,14 @@ class DroneUdpReceiver:
             self.stats.dropped_chunks += 1
 
     def _schedule(self, cb, *args) -> None:
-        if cb is None or self._loop is None:
+        if cb is None or self._loop is None or self._loop.is_closed():
             return
         res = cb(*args)
         if asyncio.iscoroutine(res):
-            self._loop.create_task(res)
+            try:
+                self._loop.create_task(res)
+            except RuntimeError:
+                pass
 
     def status(self) -> dict:
         age_s = (
