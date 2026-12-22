@@ -1317,18 +1317,17 @@
         v += e88GpValue(b.gp, gp);
         return Math.min(1, v);
       };
-      let throttle = cval('throttle_up') - cval('throttle_down');
-      let yaw = cval('yaw_right') - cval('yaw_left');
-      let pitch = cval('pitch_fwd') - cval('pitch_back');
-      let roll = cval('roll_right') - cval('roll_left');
+      // Teclado + mouse + gamepad PS2 somam juntos (ambos sempre ativos).
+      const gpv = window.__e88GpVec || { roll: 0, pitch: 0, yaw: 0, throttle: 0 };
+      let throttle = cval('throttle_up') - cval('throttle_down') + (gpv.throttle || 0);
+      let yaw = cval('yaw_right') - cval('yaw_left') + (gpv.yaw || 0);
+      let pitch = cval('pitch_fwd') - cval('pitch_back') + (gpv.pitch || 0);
+      let roll = cval('roll_right') - cval('roll_left') + (gpv.roll || 0);
       if (e88Pointer.L.drag) { throttle += -e88Pointer.L.y; yaw += e88Pointer.L.x; }
       if (e88Pointer.R.drag) { pitch += -e88Pointer.R.y; roll += e88Pointer.R.x; }
       const clamp = v => Math.max(-1, Math.min(1, Math.round(v * 100) / 100));
       const dz = v => Math.abs(v) < 0.06 ? 0 : clamp(v);
       throttle = dz(throttle); yaw = dz(yaw); pitch = dz(pitch); roll = dz(roll);
-      // Com o gamepad PS2 ativo, o loop PS2 (pollPs2Gamepad) e quem envia o RC e
-      // move o controle E88 na tela; evita sobrescrever com zeros a cada tick.
-      if (window.__e88GpActive) return;
       e88MaybeSendRc({ roll, pitch, throttle, yaw }, true);
       // Mostra o gamepad/teclado movendo os analógicos na tela (antes só o mouse movia).
       const kL = $('e88KnobL'), kR = $('e88KnobR');
@@ -3589,22 +3588,16 @@
         $('ps2RawOut').textContent = `${normGp.fixTag || ''}axes:[${normGp.axes.map(v => Number(v).toFixed(2)).join(' ')}] btns:${pressedIdx}`;
       }
       if ($('rcLabel')) $('rcLabel').innerHTML = `<div class="k">RC Ativo</div><div class="v">T:${throttle.toFixed(2)} Y:${yaw.toFixed(2)} P:${pitch.toFixed(2)} R:${roll.toFixed(2)}</div>`;
-      // Espelha o gamepad PS2 no Controle E88 simulado (analógicos + leitura + status).
+      // Publica o vetor do PS2 para o loop do Controle E88 (e88Poll) somar com
+      // teclado/mouse e enviar UM unico RC (o PS2 nao zera mais o RC do teclado).
       const e88GpActive = Math.abs(roll) + Math.abs(pitch) + Math.abs(yaw) + Math.abs(throttle) > 0.02;
+      window.__e88GpVec = { roll, pitch, yaw, throttle };
       window.__e88GpActive = e88GpActive;
-      if (e88GpActive) {
-        const kL = $('e88KnobL'), kR = $('e88KnobR');
-        if (kL && !e88Pointer.L.drag) kL.style.transform = `translate(${(yaw * 100).toFixed(0)}%, ${(-throttle * 100).toFixed(0)}%)`;
-        if (kR && !e88Pointer.R.drag) kR.style.transform = `translate(${(roll * 100).toFixed(0)}%, ${(-pitch * 100).toFixed(0)}%)`;
-        const out = $('e88StickOut');
-        if (out) out.innerHTML = `<div class="k">Stick</div><div class="v">T:${throttle.toFixed(2)} Y:${yaw.toFixed(2)} P:${pitch.toFixed(2)} R:${roll.toFixed(2)}</div>`;
-        if (typeof e88SetSend === 'function') e88SetSend(`gamepad: T:${throttle.toFixed(2)} Y:${yaw.toFixed(2)} P:${pitch.toFixed(2)} R:${roll.toFixed(2)}`);
-      }
 
       const now = Date.now();
-      if (now - lastRcSendMs >= 80) {
+      if (!e88PanelOpen() && now - lastRcSendMs >= 80) {
         lastRcSendMs = now;
-        // Envia sempre (qualquer modo): o backend aceita RC sempre, como controle fisico.
+        // Painel E88 fechado: PS2 ainda fala direto (painel aberto = e88Poll envia).
         if (state.ws && state.ws.readyState === WebSocket.OPEN) {
           state.ws.send(JSON.stringify({ type: 'rc', roll, pitch, yaw, throttle }));
         } else {
