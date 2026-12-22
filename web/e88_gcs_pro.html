@@ -487,13 +487,27 @@
           <div class="grid2" style="margin-top:4px">
             <label>Fonte de profundidade
               <select id="depthSource">
-                <option value="off">Desligada</option>
-                <option value="binocular">Binocular (estéreo SGBM)</option>
-                <option value="model">Image-to-depth (ONNX)</option>
+                <option value="model">Monocular — image-to-depth ONNX (padrão)</option>
+                <option value="binocular">Binocular (beta) — par com baseline estimada</option>
                 <option value="orb">ORB (triangulação)</option>
+                <option value="off">Desligada</option>
               </select>
             </label>
-            <label>Passo da grade (px) <input id="depthStep" type="number" min="4" max="64" step="2" value="14" /></label>
+            <label>Passo da grade (px) <input id="depthStep" type="number" min="4" max="64" step="2" value="12" /></label>
+          </div>
+          <div class="grid2" style="margin-top:4px">
+            <label>Movimento à direita por passo (cm) <input id="depthPairMoveCm" type="number" min="2" max="50" step="1" value="12" /></label>
+            <label>Acomodação do par (ms) <input id="depthPairSettleMs" type="number" min="50" max="5000" step="50" value="350" /></label>
+          </div>
+          <div class="grid2" style="margin-top:4px">
+            <label>Disparidade do par
+              <select id="depthPairMatcher">
+                <option value="auto">Auto (nrs-edge ONNX → SGBM)</option>
+                <option value="nrs_edge">nrs-edge ONNX (24 MB, preciso)</option>
+                <option value="sgbm">SGBM (ultra-rápido)</option>
+              </select>
+            </label>
+            <div style="font-size:9px;color:#64748b;display:flex;align-items:end">Baseline = EKF/Kalman + fluxo óptico + barômetro (fundida com o comando), sem piso.</div>
           </div>
           <div class="grid2" style="margin-top:4px">
             <label style="font-size:10px;color:#94a3b8;display:flex;align-items:center;gap:4px">
@@ -582,6 +596,8 @@
         </label>
         <div class="grid2" style="margin-top:4px">
           <button id="btnMapSweep" class="primary" title="Gira em passos de graus e grava fingerprint/âncoras Wi-Fi">Mapear (girar em graus)</button>
+          <button id="btnMapPairs" class="ok" title="Por passo: captura 1 → desloca à direita (cm) → captura 2 → disparidade/baseline EKF+fluxo → âncoras → gira">Mapear em pares (passo + direita)</button>
+          <button id="btnMapPairsStop" class="warn">Parar pares</button>
           <button id="btnRecognize" class="ok" title="Varredura em graus + sensores + fingerprint Wi-Fi + CNN visual p/ localizar em cena conhecida">Reconhecer cenário</button>
           <button id="btnHoldMap" class="primary" title="Paira (hold), gira em graus, grava fingerprint e encontra/estima âncoras">Hold: mapear + âncoras</button>
           <button id="btnHoldStop" class="warn">Parar hold</button>
@@ -1665,7 +1681,16 @@
       const v = el.querySelector('.v'); if (!v) return;
       const rec = (st && (st.recognition || st.last_recognition)) || state.recognition || {};
       const hold = (st && (st.hold || st.last_hold)) || state.hold || {};
+      const pair = (st && st.pair_mapping) || state.pairMapping || {};
       const parts = [];
+      if (pair && (pair.steps_total || pair.active)) {
+        const last = pair.last_step || {};
+        const bl = last.baseline ? ` · b ${Number(last.baseline.baseline_m || 0).toFixed(3)}m (${last.baseline.source || '?'})` : '';
+        const cal = last.calibrate && last.calibrate.scale ? ` · escala par ${last.calibrate.scale}` : '';
+        const act = pair.active ? 'ATIVO' : 'ok';
+        parts.push(`Pares ${act}: ${pair.steps_done || 0}/${pair.steps_total || 0} @${pair.move_right_m ? Math.round(pair.move_right_m * 100) : '?'}cm${bl}${cal}`
+          + (pair.last_error ? ` · ERRO ${pair.last_error}` : ''));
+      }
       if (rec && (rec.steps_total || rec.scene)) {
         parts.push(`Reconhecimento ${rec.active ? 'ATIVO' : 'ok'}: ${rec.steps_done || 0}/${rec.steps_total || 0}${rec.scene ? ' → ' + rec.scene : ''}`
           + (rec.best && rec.best.score !== undefined ? ` (Wi-Fi score ${rec.best.score})` : '')
@@ -1745,6 +1770,17 @@
       on('vision_config', cfg => { if ($('visionCfgInfo')) { const v = $('visionCfgInfo').querySelector('.v'); if (v) v.textContent = `${cfg.optical_flow_enabled === false ? 'fluxo OFF (SLAM só sensores)' : 'fluxo ON'} · escala ${cfg.flow_input_percent || 100}% · ${cfg.mapping_slam_mode || ''}`; } });
       on('depth_config', d => _updateDepthYoloeInfo(d, null));
       on('yoloe_config', d => _updateDepthYoloeInfo(null, d));
+      on('pair_step', p => {
+        if (p && p.steps_total !== undefined) {
+          state.pairMapping = p;
+          updateMapNavInfo();
+          const last = p.last_step;
+          if (last) log(`Par passo ${Number(last.step || 0) + 1}: ${last.ok ? 'ok' : 'falhou (' + (last.reason || '?') + ')'}`
+            + (last.baseline ? ` · b=${Number(last.baseline.baseline_m || 0).toFixed(3)}m ${last.baseline.source || ''}` : '')
+            + (last.cloud_added !== undefined && last.cloud_added !== null ? ` · +${last.cloud_added} pts` : '')
+            + (last.dense_mesh ? ` · +${last.dense_mesh.faces_added || 0} faces` : ''), last.ok ? 'INFO' : 'WARN');
+        }
+      });
     }
     connectSSE();
     refreshAnchors3d();
@@ -1790,8 +1826,11 @@
       const c = (depthCfgLast && depthCfgLast.config) || {};
       const y = (yoloeCfgLast && yoloeCfgLast.config) || {};
       const modelTxt = (yoloeCfgLast && yoloeCfgLast.model_present === false) ? ' (modelo ausente)' : '';
-      v.textContent = `depth ${c.source || 'off'} · passo ${c.sample_step_px ?? 14} px · surface-only ${c.surface_only !== false ? 'ON' : 'OFF'}`
-        + ` · malha densa ${c.dense_mesh !== false ? 'ON' : 'OFF'} · YOLOE ${y.enabled ? 'ON' : 'OFF'} conf ${Number(y.confidence ?? 0.35).toFixed(2)}${modelTxt}`;
+      const matcherTxt = depthCfgLast && depthCfgLast.pair_matcher
+        ? ` · par ${Math.round((c.pair_move_right_m ?? 0.12) * 100)}cm/${c.pair_settle_ms ?? 350}ms/${c.pair_matcher || 'auto'}${depthCfgLast.pair_matcher.matcher_model_present === false ? ' (nrs-edge ausente)' : ''}`
+        : '';
+      v.textContent = `depth ${c.source || 'model'} · passo ${c.sample_step_px ?? 12} px · surface-only ${c.surface_only !== false ? 'ON' : 'OFF'}`
+        + ` · malha densa ${c.dense_mesh !== false ? 'ON' : 'OFF'}${matcherTxt} · YOLOE ${y.enabled ? 'ON' : 'OFF'} conf ${Number(y.confidence ?? 0.35).toFixed(2)}${modelTxt}`;
     }
     async function loadDepthYoloeCfg() {
       try {
@@ -1803,6 +1842,9 @@
           if ($('depthStep')) $('depthStep').value = String(d.config.sample_step_px ?? 14);
           if ($('depthSurfaceOnly')) $('depthSurfaceOnly').checked = d.config.surface_only !== false;
           if ($('depthDenseMesh')) $('depthDenseMesh').checked = d.config.dense_mesh !== false;
+          if ($('depthPairMoveCm')) $('depthPairMoveCm').value = String(Math.round((d.config.pair_move_right_m ?? 0.12) * 100));
+          if ($('depthPairSettleMs')) $('depthPairSettleMs').value = String(d.config.pair_settle_ms ?? 350);
+          if ($('depthPairMatcher')) $('depthPairMatcher').value = d.config.pair_matcher || 'auto';
         }
         if (y && y.config) {
           if ($('yoloeEnabled')) $('yoloeEnabled').checked = !!y.config.enabled;
@@ -1813,10 +1855,13 @@
     }
     if ($('btnApplyDepthCfg')) $('btnApplyDepthCfg').onclick = async () => {
       const dPay = {
-        source: $('depthSource')?.value || 'off',
-        sample_step_px: Math.max(4, Math.min(64, parseInt($('depthStep')?.value || '14', 10) || 14)),
+        source: $('depthSource')?.value || 'model',
+        sample_step_px: Math.max(4, Math.min(64, parseInt($('depthStep')?.value || '12', 10) || 12)),
         surface_only: $('depthSurfaceOnly')?.checked !== false,
         dense_mesh: $('depthDenseMesh')?.checked !== false,
+        pair_move_right_m: Math.max(0.02, Math.min(0.5, (parseFloat($('depthPairMoveCm')?.value || '12') || 12) / 100)),
+        pair_settle_ms: Math.max(50, Math.min(5000, parseInt($('depthPairSettleMs')?.value || '350', 10) || 350)),
+        pair_matcher: $('depthPairMatcher')?.value || 'auto',
       };
       const yPay = {
         enabled: !!$('yoloeEnabled')?.checked,
@@ -1852,6 +1897,15 @@
       cmdLog(await postApi('/api/hold/map', p), `Hold: mapear + encontrar âncoras (giro ${p.step_deg}°)`);
     };
     if ($('btnHoldStop')) $('btnHoldStop').onclick = async () => cmdLog(await postApi('/api/hold/stop'), 'Parar hold');
+    if ($('btnMapPairs')) $('btnMapPairs').onclick = async () => {
+      const p = scanStepPayload();
+      const moveCm = Math.max(2, Math.min(50, parseFloat($('depthPairMoveCm')?.value || '12') || 12));
+      const settleMs = Math.max(50, Math.min(5000, parseInt($('depthPairSettleMs')?.value || '350', 10) || 350));
+      const r = await postApi('/api/mapping/pairs/start', { ...p, move_right_m: moveCm / 100, settle_ms: settleMs });
+      cmdLog(r, `Mapear em pares (passo ${p.step_deg}°, direita ${moveCm} cm, acomodação ${settleMs} ms)`);
+      if (r.ok && r.data.pair_mapping) { state.pairMapping = r.data.pair_mapping; updateMapNavInfo(); }
+    };
+    if ($('btnMapPairsStop')) $('btnMapPairsStop').onclick = async () => cmdLog(await postApi('/api/mapping/pairs/stop'), 'Parar mapeamento em pares');
     if ($('btnPlaceCapture')) $('btnPlaceCapture').onclick = async () => {
       const r = await postApi('/api/place/capture', {});
       if (r.ok) { log(`Snapshot do local salvo (embedding CNN): ${r.data.entry.id}`, 'INFO'); if (r.data.summary) { state.placeSummary = r.data.summary; updatePlaceInfo(r.data.summary, null); } }

@@ -22,7 +22,7 @@ import cv2
 import numpy as np
 
 DEFAULTS: dict = {
-    "source": "off",                       # off | orb | binocular | model
+    "source": "model",                     # model (monocular, padrão) | binocular (beta) | orb | off
     "fov_deg": 70.0,                       # FOV horizontal (graus) da câmera usada na nuvem
     "min_depth_m": 0.4,
     "max_depth_m": 25.0,
@@ -37,6 +37,12 @@ DEFAULTS: dict = {
     "surface_only": True,                  # casca externa: exclui pontos internos/duplicados (padrão leve)
     "surface_voxel_m": 0.15,
     "dense_mesh": True,                    # malha triangulada da grade de profundidade (faces texturizadas)
+    # Captura em par (pseudo-estéreo): captura1 -> move direita -> captura2 -> baseline EKF/flow + disparidade
+    "pair_move_right_m": 0.12,
+    "pair_settle_ms": 350,
+    "pair_matcher": "auto",                # auto (nrs-edge se presente, senão SGBM) | nrs_edge | sgbm
+    "pair_min_baseline_m": 0.015,
+    "pair_max_rotation_deg": 8.0,
     "model_url": "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model_quantized.onnx",
 }
 _MODEL_FILENAME = "depth_anything_v2_small_quantized.onnx"
@@ -165,6 +171,16 @@ class DepthPipeline:
                 c["surface_voxel_m"] = round(max(0.03, min(1.0, float(patch["surface_voxel_m"]))), 2)
             if "dense_mesh" in patch and patch["dense_mesh"] is not None:
                 c["dense_mesh"] = bool(patch["dense_mesh"])
+            if "pair_move_right_m" in patch and patch["pair_move_right_m"] is not None:
+                c["pair_move_right_m"] = round(max(0.02, min(0.50, float(patch["pair_move_right_m"]))), 3)
+            if "pair_settle_ms" in patch and patch["pair_settle_ms"] is not None:
+                c["pair_settle_ms"] = int(max(50, min(5000, int(patch["pair_settle_ms"]))))
+            if "pair_matcher" in patch and str(patch["pair_matcher"]).lower() in ("auto", "nrs_edge", "sgbm"):
+                c["pair_matcher"] = str(patch["pair_matcher"]).lower()
+            if "pair_min_baseline_m" in patch and patch["pair_min_baseline_m"] is not None:
+                c["pair_min_baseline_m"] = round(max(0.005, min(0.5, float(patch["pair_min_baseline_m"]))), 3)
+            if "pair_max_rotation_deg" in patch and patch["pair_max_rotation_deg"] is not None:
+                c["pair_max_rotation_deg"] = round(max(1.0, min(45.0, float(patch["pair_max_rotation_deg"]))), 1)
             if c["max_depth_m"] <= c["min_depth_m"] + 0.5:
                 c["max_depth_m"] = c["min_depth_m"] + 1.0
             changed_source = c["source"] != self.config.get("source")
@@ -355,54 +371,64 @@ class DepthPipeline:
         self._model_output = self._model_sess.get_outputs()[0].name
         return True
 
-    def _process_model(self, img: np.ndarray, pose: dict) -> dict:
+    def _infer_model_disp(self, img: np.ndarray) -> tuple[np.ndarray | None, str | None]:
+        """Roda o image-to-depth (DA V2 Small ONNX) e devolve o mapa de inverse-depth em (w,h) da imagem."""
         if not self._ensure_model():
-            return {"points": [], "reason": f"modelo_indisponivel: {self.last_error}"}
+            return None, f"modelo_indisponivel: {self.last_error}"
         h, w = img.shape[:2]
         sz = int(self.config["model_input_size"])
-        # pré-processamento Depth-Anything V2: RGB, resize (sz, sz), normalize ImageNet, NCHW
         rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
         inp_img = cv2.resize(rgb, (sz, sz), interpolation=cv2.INTER_LINEAR).astype(np.float32) / 255.0
         mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
         std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
         x = np.transpose((inp_img - mean) / std, (2, 0, 1))[None, ...].astype(np.float32)
-        out = self._model_sess.run([self._model_output], {self._model_input: x})[0]
+        with self._lock:
+            out = self._model_sess.run([self._model_output], {self._model_input: x})[0]
         disp_map = np.squeeze(out).astype(np.float32)
         if disp_map.ndim != 2 or disp_map.size < 16:
-            return {"points": [], "reason": "saida_modelo_invalida"}
+            return None, "saida_modelo_invalida"
         disp_map = cv2.resize(disp_map, (w, h), interpolation=cv2.INTER_LINEAR)
-        # Disparidade/inverse-depth: maior = mais perto. Escala métrica:
-        # (a) configurada (model_scale>0) -> depth = scale / disp ; (b) calibrada pelo piso (altitude da câmera).
+        return disp_map, None
+
+    def _scale_from_floor(self, disp_map: np.ndarray, pose: dict, w: int, h: int) -> tuple[float | None, str]:
+        """Fallback legado: escala métrica pelo pixel de piso (altitude + pitch/roll + FOV)."""
         cam = camera_pose(pose, w, h, float(self.config["fov_deg"]))
-        scale = float(self.config.get("model_scale", 0.0) or 0.0)
-        calib = "config"
-        if scale <= 0.0:
-            calib = "piso"
-            C = cam["C"]
-            K = cam["K"]
-            # pixel inferior central: raio encontra o piso z=0 -> profundidade z_cam de referência
-            u_g, v_g = int(w * 0.5), int(h * 0.98)
-            ray_cam = _ray_cam(u_g, v_g, K)
-            ray_world = cam["Rcw"].T @ ray_cam
-            if C[2] <= 0.15 or ray_world[2] >= -1e-3:
-                return {"points": [], "reason": "escala_indisponivel_sem_altitude_ou_piso"}
-            z_ref = -C[2] / ray_world[2]
-            d_ref = float(disp_map[v_g, u_g])
-            if d_ref <= 1e-6:
-                return {"points": [], "reason": "disparidade_referencia_invalida"}
-            scale = z_ref * d_ref
-        if not np.isfinite(scale) or scale <= 0:
-            return {"points": [], "reason": "escala_invalida"}
+        C = cam["C"]; K = cam["K"]
+        u_g, v_g = int(w * 0.5), int(h * 0.98)
+        ray_cam = _ray_cam(u_g, v_g, K)
+        ray_world = cam["Rcw"].T @ ray_cam
+        if C[2] <= 0.15 or ray_world[2] >= -1e-3:
+            return None, "escala_indisponivel_sem_altitude_ou_piso"
+        z_ref = -C[2] / ray_world[2]
+        d_ref = float(disp_map[v_g, u_g])
+        if d_ref <= 1e-6:
+            return None, "disparidade_referencia_invalida"
+        return z_ref * d_ref, "piso"
+
+    def _build_model_points(self, img: np.ndarray, pose: dict, disp_map: np.ndarray, scale: float,
+                            inv_c: float = 0.0) -> list[dict]:
+        """Pontos ENU do modelo monocular com escala fornecida (pair baseline ou piso/config).
+
+        depth = scale / (disp + inv_c·scale)  (inv_c=0 => depth = scale/disp, caso clássico).
+        """
+        h, w = img.shape[:2]
+        cam = camera_pose(pose, w, h, float(self.config["fov_deg"]))
         min_d, max_d = float(self.config["min_depth_m"]), float(self.config["max_depth_m"])
         step = int(self.config["sample_step_px"])
         K = cam["K"]; Rcw = cam["Rcw"]; C = cam["C"]
+        # 1/z = a·disp + c com a = 1/scale e c = inv_c (afim em inverse-depth quando o par calibra)
+        a = 1.0 / max(float(scale), 1e-12)
+        c = float(inv_c or 0.0)
         pts: list[dict] = []
         for v in range(step // 2, h, step):
             for u in range(step // 2, w, step):
                 dv = float(disp_map[v, u])
                 if dv <= 1e-6:
                     continue
-                z = scale / dv
+                denom = a * dv + c
+                if denom <= 1e-9:
+                    continue
+                z = 1.0 / denom
                 if z < min_d or z > max_d:
                     continue
                 xc = np.array([(u - K["cx"]) * z / K["fx"], (v - K["cy"]) * z / K["fy"], z])
@@ -411,6 +437,34 @@ class DepthPipeline:
                 item = self._filter_world(P, (int(r), int(g), int(b)), u, v)
                 if item is not None:
                     pts.append(item)
+        return pts
+
+    def model_disp_map(self, img: np.ndarray) -> tuple[np.ndarray | None, str | None]:
+        """Público: mapa inverse-depth do monocular (para calibrar a escala com o par)."""
+        return self._infer_model_disp(img)
+
+    def model_points_with_scale(self, img: np.ndarray, pose: dict, disp_map: np.ndarray, scale: float,
+                                inv_c: float = 0.0) -> list[dict]:
+        """Público: pontos do monocular com escala externa (baseline/disparidade do par) e offset afim."""
+        return self._build_model_points(img, pose, disp_map, scale, inv_c=inv_c)
+
+    def _process_model(self, img: np.ndarray, pose: dict) -> dict:
+        disp_map, err = self._infer_model_disp(img)
+        if err or disp_map is None:
+            return {"points": [], "reason": err or "modelo_indisponivel"}
+        h, w = img.shape[:2]
+        # Disparidade/inverse-depth: maior = mais perto. Escala métrica:
+        # (a) configurada (model_scale>0) -> depth = scale / disp ; (b) calibrada pelo piso (fallback legado).
+        scale = float(self.config.get("model_scale", 0.0) or 0.0)
+        calib = "config"
+        if scale <= 0.0:
+            scale, r = self._scale_from_floor(disp_map, pose, w, h)
+            if scale is None:
+                return {"points": [], "reason": r}
+            calib = r
+        if not np.isfinite(scale) or scale <= 0:
+            return {"points": [], "reason": "escala_invalida"}
+        pts = self._build_model_points(img, pose, disp_map, scale)
         return {"points": pts, "reason": None if pts else "sem_pontos_validos", "model_scale": round(scale, 4),
                 "calibration": calib}
 

@@ -39,6 +39,14 @@ from .wifi_soop import FingerprintEntry, WifiAnchor, WifiBeacon, WifiSoopManager
 from .place_recognition import PlaceGallery
 from .depth_sources import DenseSurfaceBuilder, DepthPipeline, prune_interior_points
 from .yoloe_anchors import YoloeAnchorFinder
+from .pair_depth import (
+    PairStereoMatcher,
+    calibrate_mono_scale,
+    disparity_to_points,
+    estimate_baseline,
+    image_motion_check,
+    warp_second_to_first,
+)
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 WEB_HTML = BASE_DIR / "web" / "e88_gcs_pro.html"
@@ -46,7 +54,7 @@ WEB_HTML = BASE_DIR / "web" / "e88_gcs_pro.html"
 DATA_DIR = Path(os.environ.get("E88_GCS_DATA_DIR", str(BASE_DIR / "data")))
 OTA_DIR = DATA_DIR / "ota"
 
-app = FastAPI(title="E88 GCS Pro Backend", version="0.6.0")
+app = FastAPI(title="E88 GCS Pro Backend", version="0.8.0")
 
 # Token opcional de LAN: se E88_GCS_TOKEN estiver definido, mutações exigem
 # header X-GCS-Token. Sem a variável, comportamento atual (LAN confiável).
@@ -68,6 +76,15 @@ place_gallery = PlaceGallery(DATA_DIR / "place_gallery")
 depth_pipeline = DepthPipeline()
 # Malha densa triangulada da grade de profundidade (faces texturizadas) acumulada no mapeamento.
 dense_surface = DenseSurfaceBuilder()
+# Captura em par (pseudo-estéreo): disparidade nrs-edge ONNX (compacto, Apache-2.0) com fallback SGBM.
+pair_matcher = PairStereoMatcher()
+# Sessão de mapeamento por passo em par: captura1 -> move direita -> captura2 -> gira.
+pair_session: dict[str, Any] = {
+    "active": False, "step_deg": 45.0, "steps_total": 8, "steps_done": 0,
+    "move_right_m": 0.12, "settle_ms": 350, "dwell_ms": 350,
+    "last_step": None, "last_error": None, "started_at": None, "finished_at": None,
+}
+_pair_task: asyncio.Task | None = None
 
 
 def _current_mesh_rev() -> int:
@@ -269,6 +286,8 @@ def _snapshot_status() -> dict:
     payload["place"] = place_gallery.summary()
     payload["depth"] = {**depth_pipeline.status(), "last_result": depth_pipeline.last_result}
     payload["yoloe"] = yoloe_finder.status()
+    payload["pair_matcher"] = pair_matcher.status()
+    payload["pair_mapping"] = dict(pair_session)
     return payload
 
 
@@ -497,6 +516,11 @@ class DepthConfigRequest(BaseModel):
     surface_only: bool | None = None
     surface_voxel_m: float | None = None
     dense_mesh: bool | None = None
+    pair_move_right_m: float | None = None
+    pair_settle_ms: int | None = None
+    pair_matcher: str | None = None
+    pair_min_baseline_m: float | None = None
+    pair_max_rotation_deg: float | None = None
 
 
 class YoloeConfigRequest(BaseModel):
@@ -596,6 +620,9 @@ async def _depth_ticker() -> None:
         try:
             if not controller.mapping_active:
                 continue
+            # No mapeamento por passo em par a captura é event-driven (_pair_mapping_loop): sem polling duplicado.
+            if pair_session.get("active"):
+                continue
             if depth_pipeline.config.get("source", "off") == "off" and not yoloe_finder.config.get("enabled"):
                 continue
             raw = udp_receiver.latest_jpeg
@@ -614,9 +641,314 @@ async def _depth_ticker() -> None:
             pass
 
 
+# ===== Captura em par (pseudo-estéreo): baseline EKF/flow + disparidade =====
+class PairProcessRequest(BaseModel):
+    image1_b64: str
+    image2_b64: str
+    baseline_m: float | None = None
+    pose1: dict[str, Any] | None = None
+    pose2: dict[str, Any] | None = None
+    fix_anchors: bool = True
+    source: str | None = None
+    matcher: str | None = None
+
+
+class PairMappingRequest(BaseModel):
+    step_deg: float = 45.0
+    dwell_ms: int = 350
+    move_right_m: float | None = None
+    settle_ms: int | None = None
+    steps_total: int | None = None
+
+
+def _ekf_pose_dict() -> dict:
+    ekf = controller.ekf.snapshot()
+    return {"east_m": ekf["east_m"], "north_m": ekf["north_m"], "alt_m": ekf["alt_m"],
+            "yaw_deg": ekf["yaw_deg"], "roll_deg": ekf["roll_deg"], "pitch_deg": ekf["pitch_deg"]}
+
+
+def _pose_shift_right(pose: dict, meters: float) -> dict:
+    """Pose deslocada `meters` para a direita da câmera (mesmo yaw/pitch/roll)."""
+    yaw = math.radians(float(pose.get("yaw_deg", 0.0) or 0.0))
+    p = dict(pose)
+    p["east_m"] = float(pose.get("east_m", 0.0) or 0.0) + math.cos(yaw) * float(meters)
+    p["north_m"] = float(pose.get("north_m", 0.0) or 0.0) - math.sin(yaw) * float(meters)
+    return p
+
+
+def _run_pair_yolo(img1_bgr, img2_bgr, pose1: dict, pose2: dict, b_cmd_m: float,
+                   force_yolo: bool = False, source_override: str | None = None,
+                   matcher_override: str | None = None) -> dict:
+    """Processa um PAR (captura1, captura2 deslocada p/ direita): baseline EKF/flow + disparidade.
+
+    - binocular (beta): disparidade do par -> z = fx·b/d (sem baseline declarada).
+    - model (monocular, padrão): DA V2 gera o mapa denso e a escala métrica vem do par
+      (calibrate_mono_scale), substituindo a calibração pelo piso.
+    """
+    out: dict[str, Any] = {"ok": False, "reason": None, "baseline": None, "motion": None,
+                           "disparity": None, "calibrate": None, "depth": None,
+                           "cloud_added": 0, "cloud_pruned": 0, "dense_mesh": None,
+                           "detections": [], "anchors_fixed": []}
+    if img1_bgr is None or img2_bgr is None or img1_bgr.size == 0 or img2_bgr.size == 0:
+        out["reason"] = "imagens_invalidas"
+        return out
+    if img1_bgr.shape[:2] != img2_bgr.shape[:2]:
+        img2_bgr = cv2.resize(img2_bgr, (img1_bgr.shape[1], img1_bgr.shape[0]), interpolation=cv2.INTER_AREA)
+    cfg = depth_pipeline.config
+    fov = float(cfg.get("fov_deg", 70.0))
+    h, w = img1_bgr.shape[:2]
+    src = str(source_override or cfg.get("source", "model"))
+    if src not in ("binocular", "model", "orb"):
+        src = "model"
+
+    base = estimate_baseline(pose1, pose2, b_cmd_m, fov, w, h,
+                             min_baseline_m=float(cfg.get("pair_min_baseline_m", 0.015) or 0.015),
+                             max_rotation_deg=float(cfg.get("pair_max_rotation_deg", 8.0) or 8.0))
+    out["baseline"] = base
+    if not base.get("valid"):
+        out["reason"] = base.get("reason") or "baseline_invalida"
+        return out
+    # Movimento para a direita deve dar bx > 0 (imagem 1 = esquerda, imagem 2 = direita).
+    if float(base.get("t_cam", [0, 0, 0])[0]) < 0:
+        img1_bgr, img2_bgr = img2_bgr, img1_bgr
+        pose1, pose2 = pose2, pose1
+        base = estimate_baseline(pose1, pose2, b_cmd_m, fov, w, h,
+                                 min_baseline_m=float(cfg.get("pair_min_baseline_m", 0.015) or 0.015),
+                                 max_rotation_deg=float(cfg.get("pair_max_rotation_deg", 8.0) or 8.0))
+        out["baseline"] = base
+        if not base.get("valid"):
+            out["reason"] = base.get("reason") or "baseline_invalida"
+            return out
+
+    # 1) compensa rotação residual entre as capturas (IMU/EKF ΔR) -> par retificado horizontal
+    img2_aligned, warp_info = warp_second_to_first(img2_bgr, pose1, pose2, fov)
+    out["warp"] = warp_info
+    # 2) validação por imagem (ORB): precisa haver paralaxe horizontal (dx>0) e dy pequeno
+    motion = image_motion_check(img1_bgr, img2_aligned)
+    out["motion"] = motion
+    if not motion.get("ok"):
+        out["reason"] = motion.get("reason") or "par_sem_paralaxe_horizontal"
+        return out
+
+    # 3) disparidade do par (nrs-edge ONNX ou SGBM)
+    matcher = str(matcher_override or cfg.get("pair_matcher", "auto") or "auto")
+    disp_res = pair_matcher.disparity(img1_bgr, img2_aligned, matcher=matcher,
+                                      max_disparity=int(cfg.get("binocular_num_disparities", 192) or 192))
+    b_m = float(base["baseline_m"])
+    out["disparity"] = {k: v for k, v in disp_res.items() if k != "disparity"}
+    out["calibration"] = "pair_baseline"
+    step = int(cfg.get("sample_step_px", 12) or 12)
+    min_d, max_d = float(cfg.get("min_depth_m", 0.4)), float(cfg.get("max_depth_m", 25.0))
+
+    if src == "binocular":
+        pts, meta = disparity_to_points(disp_res, img1_bgr, pose1, b_m, fov, step_px=step,
+                                        min_depth_m=min_d, max_depth_m=max_d)
+        out["depth"] = {**meta, "source": "binocular", "calibration": "pair_baseline",
+                        "baseline_m": base["baseline_m"], "baseline_sigma_m": base["sigma_m"],
+                        "baseline_source": base["source"], "reason": None if pts else "sem_disparidade_valida"}
+    elif src == "model":
+        disp_mono, err = depth_pipeline.model_disp_map(img1_bgr)
+        if err or disp_mono is None:
+            out["reason"] = err or "modelo_indisponivel"
+            return out
+        cal = calibrate_mono_scale(disp_mono, disp_res, b_m, pose1, fov,
+                                   min_depth_m=min_d, max_depth_m=max_d, step_px=max(4, step // 2))
+        out["calibrate"] = cal
+        if not cal.get("valid"):
+            out["reason"] = f"escala_par_falhou: {cal.get('reason')}"
+            return out
+        scale = float(cal["scale"])
+        off = float(cal.get("offset", 0.0) or 0.0)
+        pts = depth_pipeline.model_points_with_scale(img1_bgr, pose1, disp_mono, scale, inv_c=off)
+        out["depth"] = {"source": "model", "calibration": "pair_baseline", "model_scale": round(scale, 4),
+                        "model_offset": round(off, 6),
+                        "baseline_m": base["baseline_m"], "baseline_sigma_m": base["sigma_m"],
+                        "baseline_source": base["source"], "calibrate_samples": cal.get("samples"),
+                        "disparity_valid_pct": meta_valid_pct(disp_res), "reason": None if pts else "sem_pontos_validos"}
+    else:  # orb: triangulação por pose entre as duas capturas (mesma lógica do ORB), usa baseline do par
+        pts, meta = disparity_to_points(disp_res, img1_bgr, pose1, b_m, fov, step_px=step,
+                                        min_depth_m=min_d, max_depth_m=max_d)
+        out["depth"] = {**meta, "source": "orb", "calibration": "pair_baseline",
+                        "baseline_m": base["baseline_m"], "reason": None if pts else "sem_disparidade_valida"}
+
+    if depth_pipeline.config.get("surface_only", True):
+        pts_cloud = prune_interior_points(pts, float(depth_pipeline.config.get("surface_voxel_m", 0.15) or 0.15))
+    else:
+        pts_cloud = pts
+    out["cloud_pruned"] = max(0, len(pts) - len(pts_cloud))
+    out["cloud_added"] = _ingest_depth_points(pts_cloud)
+    if depth_pipeline.config.get("dense_mesh", True) and len(pts) >= 6 and src in ("binocular", "model"):
+        max_edge = 0.6 if src == "binocular" else 1.2
+        out["dense_mesh"] = dense_surface.add_frame(pts, step_px=step, max_edge_m=max_edge)
+    out["points_total"] = len(pts)
+
+    use_yolo = force_yolo or bool(yoloe_finder.config.get("enabled"))
+    if use_yolo:
+        yoloe_finder.configure({"fov_deg": fov})
+        dets = yoloe_finder.detect(img1_bgr)
+        out["detections"] = [{k: v for k, v in d.items() if k != "mask_polygons"} for d in dets]
+        ref_lat, ref_lon = controller.state.ref_lat, controller.state.ref_lon
+        if dets and ref_lat is not None and ref_lon is not None:
+            fixed = yoloe_finder.fix_anchors(dets, pts, pose1, controller.anchors, ref_lat, ref_lon,
+                                             controller.state.ref_alt or 0.0, image_size=(w, h))
+            out["anchors_fixed"] = fixed
+
+    out["ok"] = True
+    if out["cloud_added"] or out["anchors_fixed"] or (out.get("dense_mesh") or {}).get("faces_added"):
+        _sse_publish("model", _model3d_payload())
+    return out
+
+
+def meta_valid_pct(disp_res: dict) -> float:
+    try:
+        d = disp_res.get("disparity")
+        if d is None:
+            return 0.0
+        return round(float((d > 0.5).mean()) * 100.0, 1)
+    except Exception:
+        return 0.0
+
+
+@app.post("/api/depth/process_pair")
+def api_depth_process_pair(req: PairProcessRequest) -> dict:
+    """Processa um par de imagens (captura1 + captura2 deslocada p/ direita) sem baseline declarada."""
+    img1 = _decode_b64_image(req.image1_b64)
+    img2 = _decode_b64_image(req.image2_b64)
+    if img1 is None or img2 is None:
+        raise HTTPException(status_code=422, detail="Imagens inválidas (image1_b64/image2_b64).")
+    pose_now = _ekf_pose_dict()
+    b_cmd = req.baseline_m if req.baseline_m is not None else float(depth_pipeline.config.get("pair_move_right_m", 0.12) or 0.12)
+    pose1 = dict(req.pose1) if req.pose1 else pose_now
+    if req.pose2:
+        pose2 = dict(req.pose2)
+    else:
+        # sem pose2 explícita: desloca a pose1 para a direita pela baseline fornecida (teste/bench)
+        pose2 = _pose_shift_right(pose1, max(0.0, float(b_cmd or 0.0)))
+    res = _run_pair_yolo(img1, img2, pose1, pose2, float(b_cmd or 0.0), force_yolo=bool(req.fix_anchors),
+                         source_override=req.source, matcher_override=req.matcher)
+    return {**res, "cloud_total": len(controller.slam.cloud), "mesh_rev": _current_mesh_rev(),
+            "anchors_total": len(controller.anchors.anchors), "matcher": pair_matcher.status()}
+
+
+async def _wait_fresh_frame(prev_ts: float, timeout_s: float = 3.0) -> tuple[bytes | None, float]:
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < timeout_s:
+        ts = udp_receiver.latest_frame_ts
+        if ts and ts != prev_ts and udp_receiver.latest_jpeg:
+            return udp_receiver.latest_jpeg, ts
+        await asyncio.sleep(0.02)
+    return None, prev_ts
+
+
+async def _pair_mapping_loop(step_deg: float, dwell_s: float, move_right_m: float, settle_s: float, steps_total: int) -> None:
+    """Mapeamento por passo com par pseudo-estéreo: captura1 -> desloca direita -> captura2 -> gira."""
+    try:
+        for k in range(steps_total):
+            if not pair_session.get("active"):
+                break
+            # aguarda estabilizar (dwell) e captura 1
+            await asyncio.sleep(max(0.0, dwell_s))
+            prev_ts = udp_receiver.latest_frame_ts
+            raw1, ts1 = await _wait_fresh_frame(prev_ts, timeout_s=max(1.0, dwell_s + 1.0))
+            if raw1 is None:
+                pair_session["last_error"] = f"passo {k}: sem frame da câmera para captura 1"
+                continue
+            pose1 = _ekf_pose_dict()
+            img1 = cv2.imdecode(np.frombuffer(raw1, dtype=np.uint8), cv2.IMREAD_COLOR)
+            if img1 is None:
+                pair_session["last_error"] = f"passo {k}: frame 1 inválido"
+                continue
+            # desloca para a direita (comando ao firmware/companion; EKF+fluxo medem a baseline real)
+            sent = udp_receiver.send_to_drone({"cmd": "nudge_right", "meters": round(move_right_m, 3),
+                                               "settle_ms": int(settle_s * 1000), "step": k})
+            await asyncio.sleep(max(0.05, settle_s))
+            prev_ts2 = udp_receiver.latest_frame_ts
+            raw2, ts2 = await _wait_fresh_frame(prev_ts2, timeout_s=1.5)
+            if raw2 is None:
+                pair_session["last_error"] = f"passo {k}: sem frame da câmera para captura 2"
+                continue
+            pose2 = _ekf_pose_dict()
+            img2 = cv2.imdecode(np.frombuffer(raw2, dtype=np.uint8), cv2.IMREAD_COLOR)
+            if img2 is None:
+                pair_session["last_error"] = f"passo {k}: frame 2 inválido"
+                continue
+            res = await asyncio.to_thread(_run_pair_yolo, img1, img2, pose1, pose2, move_right_m, False)
+            pair_session["steps_done"] = k + 1
+            pair_session["last_step"] = {
+                "step": k, "ts": time.time(), "nudge_sent": bool(sent),
+                "ok": bool(res.get("ok")), "reason": res.get("reason"),
+                "baseline": res.get("baseline"), "motion": res.get("motion"),
+                "disparity": res.get("disparity"), "calibrate": res.get("calibrate"),
+                "cloud_added": res.get("cloud_added"), "dense_mesh": res.get("dense_mesh"),
+                "anchors_fixed": len(res.get("anchors_fixed") or []),
+            }
+            if not res.get("ok"):
+                pair_session["last_error"] = f"passo {k}: {res.get('reason')}"
+            else:
+                pair_session["last_error"] = None
+            _sse_publish("pair_step", dict(pair_session))
+            # gira o passo para a próxima captura
+            udp_receiver.send_to_drone({"cmd": "scan_step", "step_deg": step_deg, "dwell_ms": int(dwell_s * 1000),
+                                        "purpose": "mapping_pair"})
+    except asyncio.CancelledError:
+        pass
+    except Exception as exc:
+        pair_session["last_error"] = f"{type(exc).__name__}: {exc}"
+    finally:
+        pair_session["active"] = False
+        pair_session["finished_at"] = time.time()
+        _sse_publish("pair_step", dict(pair_session))
+
+
+@app.post("/api/mapping/pairs/start")
+async def api_mapping_pairs_start(req: PairMappingRequest) -> dict:
+    global _pair_task
+    if pair_session.get("active"):
+        return {"ok": True, "already_active": True, "pair_mapping": dict(pair_session)}
+    cfg = depth_pipeline.config
+    move_right = float(req.move_right_m if req.move_right_m is not None else cfg.get("pair_move_right_m", 0.12) or 0.12)
+    settle_ms = int(req.settle_ms if req.settle_ms is not None else cfg.get("pair_settle_ms", 350) or 350)
+    steps_total = int(req.steps_total) if req.steps_total else max(1, int(round(360.0 / max(1.0, float(req.step_deg)))))
+    steps_total = max(1, min(72, steps_total))
+    pair_session.update({
+        "active": True, "step_deg": float(req.step_deg), "steps_total": steps_total, "steps_done": 0,
+        "move_right_m": round(max(0.02, min(0.5, move_right)), 3), "settle_ms": int(max(50, min(5000, settle_ms))),
+        "dwell_ms": int(req.dwell_ms), "last_step": None, "last_error": None,
+        "started_at": time.time(), "finished_at": None,
+    })
+    controller.set_mapping_active(True)
+    wifi_soop.mapping_active = True
+    _sse_publish("pair_step", dict(pair_session))
+    if _pair_task is not None and not _pair_task.done():
+        _pair_task.cancel()
+    _pair_task = asyncio.create_task(_pair_mapping_loop(
+        float(req.step_deg), max(0.05, float(req.dwell_ms) / 1000.0),
+        pair_session["move_right_m"], max(0.05, pair_session["settle_ms"] / 1000.0), steps_total))
+    return {"ok": True, "pair_mapping": dict(pair_session)}
+
+
+@app.post("/api/mapping/pairs/stop")
+def api_mapping_pairs_stop() -> dict:
+    global _pair_task
+    pair_session["active"] = False
+    pair_session["finished_at"] = time.time()
+    if _pair_task is not None and not _pair_task.done():
+        _pair_task.cancel()
+    sent = udp_receiver.send_to_drone({"cmd": "scan_stop"})
+    controller.set_mapping_active(False)
+    wifi_soop.mapping_active = False
+    _sse_publish("pair_step", dict(pair_session))
+    return {"ok": True, "pair_mapping": dict(pair_session), "sent": bool(sent)}
+
+
+@app.get("/api/mapping/pairs/status")
+def api_mapping_pairs_status() -> dict:
+    return {"ok": True, "pair_mapping": dict(pair_session), "matcher": pair_matcher.status()}
+
+
 @app.get("/api/depth/config")
 def api_depth_config_get() -> dict:
-    return {"ok": True, **depth_pipeline.status()}
+    return {"ok": True, **depth_pipeline.status(), "pair_matcher": pair_matcher.status()}
 
 
 @app.post("/api/depth/config")
@@ -624,7 +956,7 @@ def api_depth_config_set(req: DepthConfigRequest) -> dict:
     cfg = depth_pipeline.configure(req.model_dump(exclude_none=True))
     db.set_kv("depth_config", cfg)
     yoloe_finder.configure({"fov_deg": cfg.get("fov_deg", 70.0)})
-    out = {"ok": True, **depth_pipeline.status()}
+    out = {"ok": True, **depth_pipeline.status(), "pair_matcher": pair_matcher.status()}
     _emit_event("depth_config", out, {"type": "depth_config", **out})
     return out
 
