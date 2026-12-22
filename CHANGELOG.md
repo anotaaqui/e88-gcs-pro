@@ -1,5 +1,9 @@
 # Changelog — E88 GCS Pro
 
+## 0.9.9 (2026-12-22)
+
+- Follow anti-perda + opção de melhorias: checkbox "Melhorias" + POST /api/follow/config ligam/desligam o pacote experimental (LK em grade + inliers guiados pela velocidade, Kalman com aceleração, R adaptativo, reaquisição por template matchTemplate no coast). Medição no bench de oclusão (299 frames, carro em placa com oclusor largo, sem YOLO p/ isolar): clássico erro médio 22,2 px / IoU>0,3 em 100% / erro em oclusão 30,3 px contra 94,2 px / 51,2% / 164,6 px das melhorias (grade inclui fundo e CA estoura no coast) — padrão = clássico (melhorias desligadas), re-detecção YOLOE sempre ligada. Guardas novas nos dois modos: lock por ponto aceita re-detecção YOLOE só com IoU>=0,20 vs caixa prevista (detecção vizinha não sequestra mais a trava) e caixa de ponto menor (150x110).
+
 ## 0.9.8 (2026-12-22)
 
 - Follow com a base ligada: botão "Travar alvo" + clique na câmera trava o objeto (snap YOLOE na classe sob o clique, ou caixa por ponto); acompanhamento por fluxo óptico Lucas-Kanade (mediana + escala) fundido em Kalman 2D de imagem, com coast na oclusão (sem re-semeear no fundo) e re-detecção YOLOE com gate que alarga no coast. Caixa colorida por estado (TRACKING/COAST/LOST) sobre a imagem. Checkbox "Controlar" liga o RC da base (yaw centraliza, pitch mantém o tamanho aparente do lock; throttle/roll zerados); prioridade manual: qualquer eixo manual do operador desliga o controle do follow na hora. Endpoints: POST /api/follow/lock, POST /api/follow/release, GET /api/follow/status, POST /api/follow/control, GET /api/follow/package (assinatura do alvo p/ debug). Follow autônomo no ESP32-S3 descartado a pedido: sem técnica embarcada robusta o suficiente p/ alvo em movimento, fica só o follow com a base ligada.

@@ -1,4 +1,9 @@
-# E88 GCS Pro v49 (0.9.8)
+# E88 GCS Pro v49 (0.9.9)
+
+## 0.9.9 — Follow anti-perda: clássico + YOLO por padrão, melhorias como opção A/B
+
+- Checkbox **Melhorias** (padrão desligado): pacote experimental do tracker (LK em grade+inliers guiados, Kalman com aceleração, R adaptativo, template no coast). No bench de oclusão ele perdeu para o clássico (erro médio 94 vs 22 px; a grade inclui pontos do fundo e o Kalman com aceleração estoura no coast), então o follow roda **clássico + re-detecção YOLOE** por padrão — a opção fica para comparação.
+- Guardas nos dois modos: lock por ponto só aceita re-detecção YOLOE com IoU ≥ 0,20 contra a caixa prevista; caixa do lock por ponto menor (150×110).
 
 ## 0.9.8 — Follow com a base ligada (travar e seguir objeto na câmera)
 

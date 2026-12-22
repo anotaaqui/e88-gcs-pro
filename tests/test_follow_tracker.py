@@ -62,6 +62,20 @@ def test_set_target_enu_e_pacote():
     assert pkg["target_size"] == [2.0, 4.0, 1.5]
 
 
+def test_modo_classico_sem_melhorias_tambem_segue():
+    tr = FollowTracker()
+    tr.configure(enhanced=False)
+    st = tr.lock(_frame_with_rect(50, 80), (95, 110), [{"class_name": "carro", "confidence": 0.9, "bbox": [50, 80, 140, 140]}])
+    assert st["enhanced"] is False
+    assert tr.kf.use_accel is False
+    for i in range(1, 21):
+        st = tr.update(_frame_with_rect(50 + 2 * i, 80))
+    cx = (st["bbox"][0] + st["bbox"][2]) / 2
+    assert abs(cx - (50 + 40 + 45)) < 30
+    tr.configure(enhanced=True)
+    assert tr.status_dict()["enhanced"] is True
+
+
 def test_oclusao_faz_coast_sem_resemeear():
     tr = FollowTracker()
     tr.lock(_frame_with_rect(50, 80), (90, 110), [{"class_name": "carro", "confidence": 0.9, "bbox": [50, 80, 140, 140]}])
