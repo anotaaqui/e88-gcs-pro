@@ -55,7 +55,7 @@ WEB_HTML = BASE_DIR / "web" / "e88_gcs_pro.html"
 DATA_DIR = Path(os.environ.get("E88_GCS_DATA_DIR", str(BASE_DIR / "data")))
 OTA_DIR = DATA_DIR / "ota"
 
-app = FastAPI(title="E88 GCS Pro Backend", version="0.9.9")
+app = FastAPI(title="E88 GCS Pro Backend", version="0.9.10")
 
 # Token opcional de LAN: se E88_GCS_TOKEN estiver definido, mutações exigem
 # header X-GCS-Token. Sem a variável, comportamento atual (LAN confiável).
@@ -1504,18 +1504,6 @@ def api_follow_release() -> dict:
 def api_follow_status() -> dict:
     return {"ok": True, **follow_tracker.status_dict(),
             "control_enabled": bool(_follow_control_enabled), "last_cmd": dict(_follow_last_cmd)}
-
-
-class FollowConfigRequest(BaseModel):
-    enhanced: bool | None = None
-
-
-@app.post("/api/follow/config")
-def api_follow_config(req: FollowConfigRequest) -> dict:
-    """Liga/desliga as melhorias do tracker (LK em grade+inliers, Kalman com aceleração, R adaptativo).
-    Vale a partir do próximo lock; YOLO de re-detecção fica sempre ligado."""
-    st = follow_tracker.configure(enhanced=req.enhanced)
-    return {"ok": True, **st, "control_enabled": bool(_follow_control_enabled)}
 
 
 @app.post("/api/follow/control")

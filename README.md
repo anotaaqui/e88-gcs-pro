@@ -1,4 +1,8 @@
-# E88 GCS Pro v49 (0.9.9)
+# E88 GCS Pro v49 (0.9.10)
+
+## 0.9.10 — Follow clássico único (sem toggle de melhorias)
+
+- Removidos o checkbox "Melhorias", o endpoint `/api/follow/config` e o pacote experimental (grade/inliers, Kalman com aceleração, template): o clássico venceu no bench, então o tracker é único — LK de cantos + mediana + Kalman CV + re-detecção YOLOE.
 
 ## 0.9.9 — Follow anti-perda: clássico + YOLO por padrão, melhorias como opção A/B
 

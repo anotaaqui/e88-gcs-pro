@@ -1,5 +1,9 @@
 # Changelog — E88 GCS Pro
 
+## 0.9.10 (2026-12-22)
+
+- Remove o pacote experimental "melhorias" e o toggle do follow (checkbox, POST /api/follow/config, LK em grade/inliers guiados, Kalman com aceleração, template no coast): como o modo clássico venceu no bench de oclusão (0.9.9), o tracker fica único — cantos + mediana + Kalman CV + re-detecção YOLOE. Ficam as guardas anti-perda da 0.9.9 (IoU>=0,20 no lock por ponto, caixa de ponto 150x110).
+
 ## 0.9.9 (2026-12-22)
 
 - Follow anti-perda + opção de melhorias: checkbox "Melhorias" + POST /api/follow/config ligam/desligam o pacote experimental (LK em grade + inliers guiados pela velocidade, Kalman com aceleração, R adaptativo, reaquisição por template matchTemplate no coast). Medição no bench de oclusão (299 frames, carro em placa com oclusor largo, sem YOLO p/ isolar): clássico erro médio 22,2 px / IoU>0,3 em 100% / erro em oclusão 30,3 px contra 94,2 px / 51,2% / 164,6 px das melhorias (grade inclui fundo e CA estoura no coast) — padrão = clássico (melhorias desligadas), re-detecção YOLOE sempre ligada. Guardas novas nos dois modos: lock por ponto aceita re-detecção YOLOE só com IoU>=0,20 vs caixa prevista (detecção vizinha não sequestra mais a trava) e caixa de ponto menor (150x110).

@@ -321,7 +321,6 @@
               <button id="btnCamReset">Reset</button>
               <button id="btnFollowArm" title="Follow (base ligada): clique aqui e depois clique no objeto na câmera para travar">🎯 Travar alvo</button>
               <label title="Follow: a base manda yaw/velocidade para manter o alvo centrado na distância travada">Controlar <input id="followControl" type="checkbox" /></label>
-              <label title="Melhorias do tracker: pontos LK em grade + inliers, Kalman com aceleração (prevê curva) e R adaptativo. Desligado = clássico (cantos+mediana+Kalman CV). Vale do próximo lock; a re-detecção YOLO fica sempre ligada">Melhorias <input id="followEnhanced" type="checkbox" /></label>
               <button id="btnFollowRelease" title="Soltar o alvo do follow">Soltar</button>
               <span id="followState" style="font-size:11px;color:#8fa5bd">Follow: livre</span>
               <label>Cam <input id="alphaCam" type="range" min="0" max="1" step="0.05" value="0.40" /></label>
@@ -1448,7 +1447,6 @@
     $('btnFollowArm').onclick = () => followSetArmed(!followArmed);
     $('btnFollowRelease').onclick = async () => { followSetArmed(false); await followPost('/api/follow/release', {}); followDraw(null); if (followPollTimer) { clearInterval(followPollTimer); followPollTimer = null; } $('followState').textContent = 'Follow: livre'; };
     $('followControl').onchange = async (ev) => { await followPost('/api/follow/control', { enabled: !!ev.target.checked }); followPoll(); };
-    $('followEnhanced').onchange = async (ev) => { const r = await followPost('/api/follow/config', { enhanced: !!ev.target.checked }); if (typeof log === 'function') log(`Follow melhorias ${r && r.enhanced ? 'LIGADAS' : 'DESLIGADAS (clássico)'} — vale do próximo lock.`); };
     $('povThree').addEventListener('click', async (ev) => {
       if (!followArmed) return;
       ev.stopPropagation(); ev.preventDefault();
