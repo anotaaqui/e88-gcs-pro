@@ -1161,13 +1161,13 @@
       ];
       // C3 desligado (sem USB e sem bridge): prioridade base direta -> mostra so Base <-> Drone
       if (!serOk && !wifiOk) {
-        const directOk = !!(linkOn && tx > 0 && (cfg.transport || 'udp') === 'udp');
+        const directOk = !!(linkOn && rx > 0 && (cfg.transport || 'udp') === 'udp');
         const el1 = $('e88H1');
         if (el1) {
           el1.className = 'e88-hrow ' + (directOk ? 'ok' : 'bad');
           el1.innerHTML = directOk
-            ? `<span>✅</span><span><b>Base ↔ Drone (direto UDP):</b> OK · comandos para ${cfg.host || '192.168.1.1'}:${cfg.port || 7099} (${tx} tx)</span>`
-            : `<span>❌</span><span><b>Base ↔ Drone (direto UDP):</b> conecte a 183 no Wi‑Fi do drone e aperte ⏻ LIGAR / PAREAR (C3 desligado)</span>`;
+            ? `<span>✅</span><span><b>Base ↔ Drone (direto UDP):</b> OK · drone respondendo em ${cfg.host || '192.168.1.1'}:${cfg.port || 7099} (${tx} tx / ${rx} rx)</span>`
+            : `<span>❌</span><span><b>Base ↔ Drone (direto UDP):</b> SEM RESPOSTA do drone (${tx} tx / ${rx} rx) — conecte a 183 no Wi‑Fi do drone (ex.: WIFI-UFO-…), confira IP 192.168.1.x e aperte ⏻ LIGAR / PAREAR</span>`;
         }
         ['e88H2', 'e88H3'].forEach(id => { const e = $(id); if (e) e.style.display = 'none'; });
         if ($('e88CtrlState')) $('e88CtrlState').textContent = directOk ? 'PRONTO' : (linkOn ? 'LINK ON' : 'LINK OFF');
