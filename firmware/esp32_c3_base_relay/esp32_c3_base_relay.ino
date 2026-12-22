@@ -2,6 +2,7 @@
 #include <WiFi.h>
 #include <WiFiUdp.h>
 #include <Preferences.h>
+#include <Wire.h>
 #include <math.h>
 
 // ESP32-C3 Base Bridge / Relay (USB-CDC NDJSON)
@@ -42,8 +43,166 @@ bool simMode = false;
 unsigned long lastSimMs = 0;
 unsigned long simStartMs = 0;
 uint32_t simSeq = 0;
+unsigned long txCount = 0;
+unsigned long rxCount = 0;
 
 static bool wifiUp() { return WiFi.status() == WL_CONNECTED; }
+
+// ---------- OLED SSD1306 128x64 I2C (GPIO4 SDA / GPIO5 SCL / 0x3C) ----------
+static const int PIN_OLED_SDA = 4;
+static const int PIN_OLED_SCL = 5;
+static bool oledReady = false;
+static uint8_t oledAddr = 0x3C;
+static int oledSda = -1, oledScl = -1;
+static uint8_t oledW = 128, oledH = 64, oledPages = 8, oledColOffset = 0;
+static bool oledSmall = false;
+static uint8_t oledFb[128 * 64 / 8];
+static unsigned long lastOledMs = 0;
+static const char* lastBridgeState = "init";
+
+static const uint8_t OLED_FONT[36][5] = {
+  {0x3E,0x51,0x49,0x45,0x3E},{0x00,0x42,0x7F,0x40,0x00},{0x42,0x61,0x51,0x49,0x46},{0x21,0x41,0x45,0x4B,0x31},
+  {0x18,0x14,0x12,0x7F,0x10},{0x27,0x45,0x45,0x45,0x39},{0x3C,0x4A,0x49,0x49,0x30},{0x01,0x71,0x09,0x05,0x03},
+  {0x36,0x49,0x49,0x49,0x36},{0x06,0x49,0x49,0x29,0x1E},
+  {0x7E,0x11,0x11,0x11,0x7E},{0x7F,0x49,0x49,0x49,0x36},{0x3E,0x41,0x41,0x41,0x22},{0x7F,0x41,0x41,0x22,0x1C},
+  {0x7F,0x49,0x49,0x49,0x41},{0x7F,0x09,0x09,0x09,0x01},{0x3E,0x41,0x49,0x49,0x7A},{0x7F,0x08,0x08,0x08,0x7F},
+  {0x00,0x41,0x7F,0x41,0x00},{0x20,0x40,0x41,0x3F,0x01},{0x7F,0x08,0x14,0x22,0x41},{0x7F,0x40,0x40,0x40,0x40},
+  {0x7F,0x02,0x0C,0x02,0x7F},{0x7F,0x04,0x08,0x10,0x7F},{0x3E,0x41,0x41,0x41,0x3E},{0x7F,0x09,0x09,0x09,0x06},
+  {0x3E,0x41,0x51,0x21,0x5E},{0x7F,0x09,0x19,0x29,0x46},{0x46,0x49,0x49,0x49,0x31},{0x01,0x01,0x7F,0x01,0x01},
+  {0x3F,0x40,0x40,0x40,0x3F},{0x1F,0x20,0x40,0x20,0x1F},{0x3F,0x40,0x38,0x40,0x3F},{0x63,0x14,0x08,0x14,0x63},
+  {0x07,0x08,0x70,0x08,0x07},{0x61,0x51,0x49,0x45,0x43}
+};
+
+static void oledCmd(uint8_t c) {
+  Wire.beginTransmission(oledAddr);
+  Wire.write(0x00);
+  Wire.write(c);
+  Wire.endTransmission();
+}
+
+static void oledFlush() {
+  for (int page = 0; page < (int)oledPages; page++) {
+    oledCmd((uint8_t)(0xB0 | page));
+    oledCmd((uint8_t)(0x00 | (oledColOffset & 0x0F)));
+    oledCmd((uint8_t)(0x10 | ((oledColOffset >> 4) & 0x0F)));
+    for (int off = 0; off < (int)oledW; off += 16) {
+      int n = (int)oledW - off; if (n > 16) n = 16;
+      Wire.beginTransmission(oledAddr);
+      Wire.write(0x40);
+      Wire.write(&oledFb[page * 128 + off], n);
+      Wire.endTransmission();
+    }
+  }
+}
+
+static void oledText(int x, int y, const char* text) {
+  if (!text) return;
+  for (size_t k = 0; text[k] && x < (int)oledW - 5; k++, x += 6) {
+    char ch = text[k];
+    if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 32);
+    uint8_t cols[5] = {0, 0, 0, 0, 0};
+    if (ch >= '0' && ch <= '9') memcpy(cols, OLED_FONT[ch - '0'], 5);
+    else if (ch >= 'A' && ch <= 'Z') memcpy(cols, OLED_FONT[10 + ch - 'A'], 5);
+    else if (ch == ':') cols[1] = 0x36;
+    else if (ch == '.') cols[2] = 0x60;
+    else if (ch == '-') { cols[1] = 0x08; cols[2] = 0x08; cols[3] = 0x08; }
+    else if (ch == '/') { cols[0] = 0x60; cols[1] = 0x18; cols[2] = 0x06; }
+    else if (ch == '%') { cols[0] = 0x63; cols[1] = 0x13; cols[2] = 0x08; cols[3] = 0x64; cols[4] = 0x63; }
+    else if (ch == '_') cols[0] = cols[1] = cols[2] = cols[3] = cols[4] = 0x40;
+    for (int cx = 0; cx < 5; cx++) for (int cy = 0; cy < 7; cy++) {
+      if (cols[cx] & (1 << cy)) {
+        int px = x + cx, py = y + cy;
+        if (px >= 0 && px < (int)oledW && py >= 0 && py < (int)oledH) oledFb[px + (py / 8) * 128] |= (uint8_t)(1 << (py % 8));
+      }
+    }
+  }
+}
+
+static void oledInit() {
+  // Procura OLED em pares I2C comuns no ESP32-C3: 5/6 (placa 0.42" onboard),
+  // depois 4/5 (default do bridge), 8/9 (SuperMini), etc.
+  static const int pairs[7][2] = {{5, 6}, {4, 5}, {8, 9}, {6, 7}, {1, 2}, {20, 21}, {3, 4}};
+  static const uint8_t addrs[2] = {0x3C, 0x3D};
+  bool found = false;
+  for (int pi = 0; pi < 7 && !found; pi++) {
+    int sda = pairs[pi][0], scl = pairs[pi][1];
+    Wire.begin(sda, scl);
+    Wire.setClock(100000);
+    delay(5);
+    for (int ai = 0; ai < 2 && !found; ai++) {
+      Wire.beginTransmission(addrs[ai]);
+      if (Wire.endTransmission() == 0) {
+        oledSda = sda; oledScl = scl; oledAddr = addrs[ai]; found = true;
+      }
+    }
+  }
+  if (!found) { oledReady = false; return; }
+  // 72x40 (0.42"): SDA=5/SCL=6; 128x64: demais pares.
+  oledSmall = (oledSda == 5 && oledScl == 6);
+  if (oledSmall) { oledW = 72; oledH = 40; oledPages = 5; oledColOffset = 28; }
+  else { oledW = 128; oledH = 64; oledPages = 8; oledColOffset = 0; }
+  uint8_t mux = (uint8_t)(oledH - 1);
+  uint8_t initSeq[] = {0xAE,0xD5,0x80,0xA8,mux,0xD3,0x00,0x40,0x8D,0x14,0x20,0x00,
+                       0xA1,0xC8,0xDA,0x12,0x81,0x7F,0xD9,0xF1,0xDB,0x40,0xA4,0xA6,0xAF};
+  for (size_t i = 0; i < sizeof(initSeq); i++) oledCmd(initSeq[i]);
+  memset(oledFb, 0, sizeof(oledFb));
+  oledFlush();
+  oledReady = true;
+}
+
+static const char* roleLabel() {
+  if (simMode) return "TELEMETRIA TEST";
+  if (mode == MODE_S3_RELAY) return "S3 RELAY";
+  if (mode == MODE_E88_BRIDGE) return "BRIDGE E88";
+  return "INICIANDO";
+}
+
+static const char* stateLabel() {
+  if (simMode) return "TESTE 250MS";
+  if (strcmp(lastBridgeState, "connected") == 0) return "CONECTADO";
+  if (strcmp(lastBridgeState, "connecting") == 0) return "CONECTANDO";
+  if (strcmp(lastBridgeState, "waiting_bridge_config") == 0) return "AGUARDANDO CFG";
+  if (strcmp(lastBridgeState, "disconnected") == 0) return "DESCONECTADO";
+  if (strcmp(lastBridgeState, "s3_connected") == 0) return "S3 CONECTADO";
+  return "INICIANDO";
+}
+
+static void oledShowStatus() {
+  if (!oledReady) return;
+  char l1[24], l2[24], l3[24], l4[24];
+  bool showIp = wifiUp() && ((millis() / 2500) % 2 == 0);
+  memset(oledFb, 0, sizeof(oledFb));
+  if (oledSmall) {
+    // 72x40 (12 chars x 4 linhas compactas): papel + estado + IP/contadores
+    snprintf(l1, sizeof(l1), "C3 0.9.19");
+    const char* r;
+    if (simMode) r = "TESTE";
+    else if (mode == MODE_S3_RELAY) r = "S3 RELAY";
+    else if (mode == MODE_E88_BRIDGE) r = "BRIDGE";
+    else r = "INIT";
+    snprintf(l2, sizeof(l2), "%s", r);
+    const char* s;
+    if (simMode) s = "250MS";
+    else if (strcmp(lastBridgeState, "connected") == 0) s = "CONECTADO";
+    else if (strcmp(lastBridgeState, "connecting") == 0) s = "CONECTANDO";
+    else if (strcmp(lastBridgeState, "waiting_bridge_config") == 0) s = "AGUARDA CFG";
+    else if (strcmp(lastBridgeState, "disconnected") == 0) s = "DESCONECT";
+    else if (strcmp(lastBridgeState, "s3_connected") == 0) s = "S3 OK";
+    else s = "INIT";
+    snprintf(l3, sizeof(l3), "%s", s);
+    if (showIp) snprintf(l4, sizeof(l4), "%s", WiFi.localIP().toString().c_str());
+    else snprintf(l4, sizeof(l4), "T%lu R%lu", txCount, rxCount);
+    oledText(0, 0, l1); oledText(0, 10, l2); oledText(0, 20, l3); oledText(0, 30, l4);
+  } else {
+    snprintf(l1, sizeof(l1), "E88-C3 0.9.19");
+    snprintf(l2, sizeof(l2), "%s", roleLabel());
+    snprintf(l3, sizeof(l3), "%s", stateLabel());
+    if (showIp) snprintf(l4, sizeof(l4), "IP %s", WiFi.localIP().toString().c_str());
+    else snprintf(l4, sizeof(l4), "TX %lu RX %lu", txCount, rxCount);
+    oledText(0, 0, l1); oledText(0, 16, l2); oledText(0, 32, l3); oledText(0, 48, l4);
+  }
+  oledFlush();
+}
 
 // ---------- mini parser JSON ----------
 static bool jsonStr(const String& line, const char* key, String* out) {
@@ -73,16 +232,23 @@ static bool jsonBool(const String& line, const char* key, bool dflt) {
   return dflt;
 }
 
+static void oledShowStatus();
+
 static void emitStatus(const char* state) {
-  char out[420];
+  lastBridgeState = state;
+  char out[560];
   String ip = wifiUp() ? WiFi.localIP().toString() : String("-");
   snprintf(out, sizeof(out),
     "{\"type\":\"bridge_status\",\"payload\":{\"mode\":\"%s\",\"state\":\"%s\",\"wifi\":%s,\"ip\":\"%s\","
-    "\"ssid\":\"%s\",\"host\":\"%s\",\"port\":%u,\"s3_ap\":\"%s\",\"sim\":%s}}",
+    "\"ssid\":\"%s\",\"host\":\"%s\",\"port\":%u,\"s3_ap\":\"%s\",\"sim\":%s,\"oled\":%s,"
+    "\"oled_pins\":\"%d/%d\",\"oled_size\":\"%ux%u\",\"oled_addr\":\"0x%02X\",\"tx\":%lu,\"rx\":%lu}}",
     mode == MODE_S3_RELAY ? "s3_relay" : (mode == MODE_E88_BRIDGE ? "e88_bridge" : "init"),
     state, wifiUp() ? "true" : "false", ip.c_str(), bridgeSsid.c_str(),
-    bridgeHost.c_str(), (unsigned)bridgePort, S3_AP_SSID, simMode ? "true" : "false");
+    bridgeHost.c_str(), (unsigned)bridgePort, S3_AP_SSID, simMode ? "true" : "false",
+    oledReady ? "true" : "false", oledSda, oledScl, (unsigned)oledW, (unsigned)oledH, (unsigned)oledAddr,
+    txCount, rxCount);
   Serial.println(out);
+  oledShowStatus();
 }
 
 // ---------- funcao de teste de telemetria (embarcada) ----------
@@ -97,7 +263,7 @@ static void telemetryTestStep() {
   char line[640];
   snprintf(line, sizeof(line),
     "{\"type\":\"telemetry\",\"payload\":{\"timestamp_ms\":%lu,\"dt_s\":0.25,"
-    "\"armed\":%s,\"mode\":\"%s\",\"fw_version\":\"bench-c3-0.9.17\",\"chip\":\"ESP32-C3\","
+    "\"armed\":%s,\"mode\":\"%s\",\"fw_version\":\"bench-c3-0.9.19\",\"chip\":\"ESP32-C3\","
     "\"imu\":{\"roll_deg\":%.2f,\"pitch_deg\":%.2f,\"yaw_deg\":%.2f,"
     "\"gx_rad_s\":%.3f,\"gy_rad_s\":%.3f,\"gz_rad_s\":%.3f,\"alt_m\":%.2f},"
     "\"flow\":{\"vx_m_s\":%.2f,\"vy_m_s\":%.2f,\"quality\":0.80},"
@@ -132,6 +298,17 @@ static bool telemetryTestToggle(const String& line) {
     "{\"type\":\"bench\",\"payload\":{\"fn\":\"telemetry_test\",\"mode\":\"synthetic_usb\",\"enabled\":%s,\"interval_ms\":250}}",
     en ? "true" : "false");
   Serial.println(ack);
+  if (en) {
+    emitStatus("telemetry_test");
+  } else {
+    const char* st = "init";
+    if (mode == MODE_S3_RELAY) st = wifiUp() ? "s3_connected" : "connecting";
+    else if (mode == MODE_E88_BRIDGE) {
+      if (wifiUp()) st = "connected";
+      else st = bridgeSsid.length() ? "connecting" : "waiting_bridge_config";
+    }
+    emitStatus(st);
+  }
   return true;
 }
 
@@ -198,6 +375,7 @@ static void sendHexUdp(const String& line) {
   udp.beginPacket(bridgeHost.c_str(), bridgePort);
   udp.write(buf, n);
   udp.endPacket();
+  txCount++;
 }
 
 static void forwardBridgeUdp() {
@@ -222,6 +400,7 @@ static void forwardBridgeUdp() {
   }
   out += "\"}}";
   Serial.println(out);
+  rxCount++;
 }
 
 // ---------- video do drone pelo bridge (UDP video_port -> USB video_rx) ----------
@@ -247,6 +426,7 @@ static void forwardBridgeVideo() {
   }
   out += "\"}}";
   Serial.println(out);
+  rxCount++;
 }
 
 // ---------- relay S3 ----------
@@ -257,7 +437,7 @@ static void forwardUdpToUsbRaw() {
   line.reserve(pktSize + 1);
   while (udp.available() > 0) line += (char)udp.read();
   line.trim();
-  if (line.length() > 0) Serial.println(line);
+  if (line.length() > 0) { Serial.println(line); rxCount++; }
 }
 
 static void sendToS3(const String& line) {
@@ -265,6 +445,7 @@ static void sendToS3(const String& line) {
   udp.beginPacket(S3_IP, S3_UDP_PORT);
   udp.write((const uint8_t*)line.c_str(), line.length());
   udp.endPacket();
+  txCount++;
 }
 
 static void handleSerialLine(const String& line) {
@@ -285,6 +466,8 @@ void setup() {
   Serial.begin(115200);
   delay(200);
   prefs.begin("e88bridge", false);
+  oledInit();
+  oledShowStatus();
   bridgeSsid = prefs.getString("ssid", "");
   bridgePass = prefs.getString("pass", "");
   bridgeHost = prefs.getString("host", "192.168.1.1");
@@ -348,6 +531,11 @@ void loop() {
   if (simMode && now - lastSimMs >= 250) {
     lastSimMs = now;
     telemetryTestStep();
+  }
+  // 4) OLED: atualiza status a cada 500 ms (papel, wifi/IP, TX/RX)
+  if (now - lastOledMs >= 500) {
+    lastOledMs = now;
+    oledShowStatus();
   }
   delay(2);
 }

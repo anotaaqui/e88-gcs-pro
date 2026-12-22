@@ -1,5 +1,9 @@
 # Changelog — E88 GCS Pro
 
+## 0.9.19 (2026-12-22)
+
+- OLED de status no firmware do ESP32-C3: probe I2C automatico (5/6 para placa 0.42" 72x40 com offset 28; 4/5 e outros pares para 128x64; 0x3C/0x3D); 4 linhas mostrando versao, papel (BRIDGE/S3 RELAY/TESTE), estado atual (CONECTADO/CONECTANDO/AGUARDA CFG/DESCONECT/S3 OK) e IP ou TX/RX; bridge_status reporta oled/pinos/tamanho/endereco/tx/rx. Firmware 0.9.19 gravado na COM6 e validado (OLED 5/6 72x40 0x3C).
+
 ## 0.9.18 (2026-12-22)
 
 - Controle E88 dividido em duas janelas: "Controle E88 — Simulado" (compacta: sticks + botoes de voo + status) e "Controle E88 — Configuracao & Mapeamento" (perfil/host/transporte/bridge C3/mapeamento teclado-gamepad), com botoes no topo e no proprio controle.

@@ -1,4 +1,10 @@
-# E88 GCS Pro v49 (0.9.18)
+# E88 GCS Pro v49 (0.9.19)
+
+## 0.9.19 — OLED de status no ESP32-C3 (probe I²C automático, 72×40 e 128×64)
+
+- Firmware do C3 agora detecta e usa o OLED onboard (**SSD1306 I²C, 72×40 na placa 0.42" com SDA GPIO5 / SCL GPIO6 e offset de coluna 28**, ou 128×64 em 4/5 e outros pares comuns: 5/6, 4/5, 8/9, 6/7, 1/2, 20/21, 3/4; endereços 0x3C/0x3D).
+- Status no OLED em 4 linhas: versão (`C3 0.9.19`), **papel** (`BRIDGE` / `S3 RELAY` / `TESTE` / `INIT`), **estado atual** (`CONECTADO`, `CONECTANDO`, `AGUARDA CFG`, `DESCONECT`, `S3 OK`, `250MS`) e IP ou contadores `T<n> R<n>` alternando a cada 2,5 s. Em 128×64 usa os mesmos rótulos longos (`TELEMETRIA TEST`, `BRIDGE E88`, etc.).
+- `bridge_status` (e `/api/c3/bridge/status`) reporta `oled`, `oled_pins`, `oled_size`, `oled_addr`, `tx`, `rx`; o firmware atualiza o OLED a cada 500 ms e imediatamente em cada mudança de estado/teste.
 
 ## 0.9.18 — Controle E88 em duas janelas
 
