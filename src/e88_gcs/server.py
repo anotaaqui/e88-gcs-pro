@@ -292,9 +292,12 @@ if isinstance(_saved_loc, dict) and "lat" in _saved_loc and "lon" in _saved_loc:
 try:
     _saved_native = db.get_kv("e88_native_config")
     if isinstance(_saved_native, dict) and _saved_native:
-        # Restaura perfil/host/transporte E o estado ligado: cada restart nao deve derrubar
-        # o link que o operador deixou ativo (ex.: link direto UDP 192.168.1.1:7099).
         e88_native.configure(**dict(_saved_native))
+        if _saved_native.get("enabled"):
+            # Controle pronto ao subir (como ligar o controle fisico): armado em FREE,
+            # sticks/gamepad aceitos sem precisar reclicar apos restart.
+            controller.set_arm(True)
+            controller.set_mode(FlightMode.FREE)
 except Exception:
     pass
 
