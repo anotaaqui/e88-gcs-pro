@@ -57,7 +57,7 @@ WEB_HTML = BASE_DIR / "web" / "e88_gcs_pro.html"
 DATA_DIR = Path(os.environ.get("E88_GCS_DATA_DIR", str(BASE_DIR / "data")))
 OTA_DIR = DATA_DIR / "ota"
 
-app = FastAPI(title="E88 GCS Pro Backend", version="0.9.26")
+app = FastAPI(title="E88 GCS Pro Backend", version="0.9.27")
 
 # Token opcional de LAN: se E88_GCS_TOKEN estiver definido, mutações exigem
 # header X-GCS-Token. Sem a variável, comportamento atual (LAN confiável).
@@ -538,6 +538,7 @@ async def _status_ticker() -> None:
                 last_model_sig = msig
                 _sse_publish("model", model)
             _maybe_persist_dynamic()
+            _maybe_autoconfig_c3_bridge()
         except Exception:
             pass
 
@@ -1594,6 +1595,49 @@ def _lifecycle(cmd: str, payload: dict, native_action: str | None = None) -> dic
 
 class TakeoffRequest(BaseModel):
     alt_m: float = Field(1.5, ge=0.3, le=30.0)
+
+
+@app.post("/api/e88/ligar")
+def api_e88_ligar() -> dict:
+    """Botao unico 'LIGAR DRONE' (igual ao controle): conecta o C3, configura o bridge
+    com a rede salva, aguarda CONECTADO, liga o link E88 (C3 ou UDP), arma/FREE e roda
+    calibrar giro (0x80) -> destravar helice (0x40)."""
+    # 1) serial do C3 (auto)
+    if not c3_serial.connected:
+        try:
+            c3_serial.connect("COM6", 115200)
+        except Exception:
+            pass
+    time.sleep(0.4)
+    # 2) ponte C3: manda a rede salva e espera conectar (se o C3 estiver presente)
+    saved = db.get_kv("c3_bridge_config")
+    bridge_ok = False
+    if c3_serial.connected and isinstance(saved, dict) and saved.get("ssid"):
+        st = _c3_bridge_status or {}
+        if not (st.get("wifi") and st.get("state") == "connected"):
+            c3_serial.send_packet({"type": "bridge_config", "ssid": saved["ssid"], "pass": saved.get("pass", ""),
+                                   "host": saved.get("host", "192.168.1.1"), "port": int(saved.get("port", 7099)),
+                                   "video_port": int(saved.get("video_port", 8888))})
+            for _ in range(16):
+                time.sleep(0.5)
+                st = _c3_bridge_status or {}
+                if st.get("wifi") and st.get("state") == "connected":
+                    break
+        bridge_ok = bool((_c3_bridge_status or {}).get("wifi") and (_c3_bridge_status or {}).get("state") == "connected")
+    # 3) link nativo: C3 bridge quando a ponte esta de pe; senao mantem UDP direto
+    cfg_now = e88_native.status()["config"]
+    transport = "c3" if bridge_ok else str(cfg_now.get("transport") or "udp")
+    if not bridge_ok:
+        transport = "udp"
+    e88_native.configure(enabled=True, transport=transport, allow_flight_commands=True, deadman=True)
+    _persist_native_config()
+    # 4) arma/FREE + sequencia calibrar giro -> destravar helice
+    controller.set_mode(FlightMode.FREE)
+    controller.set_arm(True)
+    native = e88_native.start_sequence()
+    return {"ok": bool(native and native.get("ok")), "armed": True, "mode": "FREE",
+            "transport": transport, "bridge": dict(_c3_bridge_status), "native": native,
+            "hint": "PRONTO: empurre o throttle para cima (▲ Subir) para decolar"}
 
 
 @app.post("/api/unlock")
@@ -2894,7 +2938,37 @@ def api_c3_bridge_config(req: C3BridgeConfigRequest) -> dict:
            "host": req.host or cfg.get("host"), "port": int(req.port or cfg.get("port") or 7099),
            "video_port": int(req.video_port or 8888)}
     sent = c3_serial.send_packet(pkt)
+    try:
+        db.set_kv("c3_bridge_config", {k: pkt[k] for k in ("ssid", "pass", "host", "port", "video_port")})
+    except Exception:
+        pass
     return {"ok": bool(sent), "sent": bool(sent), "packet": pkt, "bridge": dict(_c3_bridge_status)}
+
+
+_last_bridge_autocfg = 0.0
+
+
+def _maybe_autoconfig_c3_bridge() -> None:
+    """Reenvia a ultima rede salva ao C3 quando ele esta sem config (ex.: apos reboot/flash)."""
+    global _last_bridge_autocfg
+    if not c3_serial.connected:
+        return
+    saved = db.get_kv("c3_bridge_config")
+    if not isinstance(saved, dict) or not saved.get("ssid"):
+        return
+    st = _c3_bridge_status or {}
+    if st.get("wifi") and st.get("state") == "connected":
+        return
+    if st.get("ssid") == saved.get("ssid") and st.get("state") in ("connecting", "disconnected"):
+        return  # firmware ja esta tentando a mesma rede
+    now = time.monotonic()
+    if now - _last_bridge_autocfg < 5.0:
+        return
+    _last_bridge_autocfg = now
+    pkt = {"type": "bridge_config", "ssid": saved["ssid"], "pass": saved.get("pass", ""),
+           "host": saved.get("host", "192.168.1.1"), "port": int(saved.get("port", 7099)),
+           "video_port": int(saved.get("video_port", 8888))}
+    c3_serial.send_packet(pkt)
 
 @app.post("/api/c3/serial/connect")
 def api_c3_serial_connect(req: C3SerialConnectRequest) -> dict:

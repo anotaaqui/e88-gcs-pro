@@ -362,6 +362,7 @@ static void startE88Wifi() {
   if (bridgePass.length() > 0) WiFi.begin(bridgeSsid.c_str(), bridgePass.c_str());
   else WiFi.begin(bridgeSsid.c_str());
   lastReconnectMs = millis();
+  lastStatusMs = millis();
 }
 
 static void handleBridgeConfig(const String& line) {
@@ -441,8 +442,8 @@ static void forwardBridgeUdp() {
     out += HEXDIG[buf[i] & 0xF];
   }
   out += "\"}}";
-  Serial.println(out);
-  rxCount++;
+  // Nunca bloquear a USB: se o PC nao esta drenando (ou e video grande), descarta o quadro.
+  if (Serial.availableForWrite() > (int)out.length() + 2) { Serial.println(out); rxCount++; }
 }
 
 // ---------- video do drone pelo bridge (UDP video_port -> USB video_rx) ----------
@@ -467,8 +468,7 @@ static void forwardBridgeVideo() {
     out += HEXDIG[vbuf[i] & 0xF];
   }
   out += "\"}}";
-  Serial.println(out);
-  rxCount++;
+  if (Serial.availableForWrite() > (int)out.length() + 2) { Serial.println(out); rxCount++; }
 }
 
 // ---------- relay S3 ----------
@@ -555,16 +555,27 @@ void loop() {
       if (!bridgeUpReported) {
         bridgeUpReported = true;
         emitStatus("connected");
+        lastStatusMs = now;
       }
       forwardBridgeUdp();
       forwardBridgeVideo();
+      // status periodico tambem quando conectado (base pode ter reconectado a USB depois)
+      if (now - lastStatusMs > 5000) { lastStatusMs = now; emitStatus("connected"); }
     } else {
       if (bridgeUpReported) {
         bridgeUpReported = false;
         emitStatus("disconnected");
+        lastStatusMs = now;
       }
-      if (bridgeSsid.length() > 0 && now - lastReconnectMs > 8000) startE88Wifi();
-      if (now - lastStatusMs > 8000) { lastStatusMs = now; emitStatus("connecting"); }
+      if (bridgeSsid.length() > 0 && now - lastReconnectMs > 12000) {
+        // WiFi.reconnect() (sem disconnect bloqueante) evita travar o radio em loops de queda
+        WiFi.reconnect();
+        lastReconnectMs = now;
+      }
+      if (now - lastStatusMs > 8000) {
+        lastStatusMs = now;
+        emitStatus(bridgeSsid.length() > 0 ? "connecting" : "waiting_bridge_config");
+      }
     }
   } else if (mode == MODE_S3_RELAY) {
     if (wifiUp()) forwardUdpToUsbRaw();

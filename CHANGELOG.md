@@ -1,5 +1,12 @@
 # Changelog — E88 GCS Pro
 
+## 0.9.27 (2026-12-22)
+
+- UX simples: controle principal so com 2 sticks, LIGAR/PAREAR (POST /api/e88/ligar faz tudo), DESTRAVAR HELICE, SUBIR/LIGAR MOTOR (throttle pulse), POUSAR, EMERGENCIA, Trim frente/tras; Avancado recolhido (layout v5) com config/bridge/extras/mapeamento.
+- Bridge config persistida (c3_bridge_config) e reenviada sozinha ao C3; auto-config no ticker.
+- C3 USB: firmware descarta quadro grande com USB cheia (nao bloqueia); base escreve fora do lock (timeout 0.15s) sem derrubar serial; corrige travamento write timeout.
+- Link nativo E88 persiste enabled entre restarts; /api/e88/ligar arma/FREE e calibra->destrava.
+
 ## 0.9.26 (2026-12-22)
 
 - Botao "DESTRAVAR HELICE" no controle (POST /api/unlock: arma + FREE + unlock 0x40 800ms) e tecla U/mapeavel; Ligar/Parear calibrate_gyro 0x80 -> unlock 0x40.

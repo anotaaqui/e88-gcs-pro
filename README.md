@@ -1,4 +1,12 @@
-# E88 GCS Pro v49 (0.9.26)
+# E88 GCS Pro v49 (0.9.27)
+
+## 0.9.27 — Controle simples (igual ao controle físico): LIGAR/PAREAR → SUBIR, Avançado recolhido
+
+- Janela principal do **Controle E88** agora é só o controle: 2 sticks, **⏻ LIGAR / PAREAR** (faz tudo: conecta C3, configura bridge com a rede salva, espera conectar, liga o link via C3 ou UDP, arma/FREE, calibra giro 0x80 → destrava hélice 0x40), **🔓 DESTRAVAR HÉLICE**, **▲ SUBIR / LIGAR MOTOR** (pulso de throttle 1,3 s), **▼ POUSAR**, **■ EMERGÊNCIA** e Trim ▲/▼ frente/trás. Status único em português.
+- Tudo o mais (perfil/host/porta/gear, transporte, bridge C3/scan/telemetria, extras Câmera/Headless/Alt/Flip/Stop, trim roll/yaw, leitura de stick, mapeamento teclado/gamepad) foi para a janela **Avançado**, recolhida por padrão (layout v5).
+- `POST /api/e88/ligar`: botão único de partida; a rede do bridge fica persistida (`c3_bridge_config`) e a base reenvia sozinha ao C3 após reboot/flash.
+- **C3 USB estável**: firmware descarta linhas grandes (vídeo/telemetria) quando a USB está cheia (nunca bloqueia) e a base não segura o lock durante o write (timeout 0,15 s, sem derrubar a serial).
+- **Correção de estado**: o link nativo persiste ligado entre restarts; `/api/unlock` e `/api/e88/ligar` sempre armam/FREE.
 
 ## 0.9.26 — Botão 🔓 DESTRAVAR HÉLICE + ligar/Parear em ordem + link persiste entre restarts
 

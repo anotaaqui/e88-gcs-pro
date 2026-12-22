@@ -236,6 +236,11 @@
     .e88-bind-row { display: grid; grid-template-columns: 1fr auto auto auto auto; gap: 4px; align-items: center; font-size: 11px; padding: 2px 0; border-bottom: 1px solid rgba(58,76,96,.35); }
     .e88-bind-row button { font-size: 10px; padding: 3px 6px; }
     .e88-bind-chip { color: #7ef0d4; font-family: ui-monospace, Consolas, monospace; font-size: 10px; white-space: nowrap; }
+    .e88-hrow { display: flex; align-items: flex-start; gap: 6px; padding: 3px 6px; border-radius: 6px; background: #0d1722; border: 1px solid #223548; font-size: 11px; line-height: 1.35; color: #9fb3c8; }
+    .e88-hrow.ok { border-color: #2f7d5f; color: #9ff0c8; }
+    .e88-hrow.bad { border-color: #7a2b2b; color: #ffb3ae; }
+    .e88-hrow b { color: #e6eef8; font-weight: 700; }
+    #e88Health { display: flex; flex-direction: column; gap: 3px; }
     .e88-actions { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; }
     .e88-actions button { font-size: 11px; padding: 6px 4px; }
     /* Painel próprio Controle E88: corpo do controle */
@@ -286,7 +291,7 @@
     <button id="btnArm" class="ok">ARM</button>
     <button id="btnDisarm" class="err">DISARM</button>
     <button id="btnOpenE88Remote" class="primary" title="Abre o Controle E88 simulado (controle na tela, teclado e gamepad)">🎮 Controle E88</button>
-    <button id="btnOpenE88CfgTop" title="Abre a configuração do Controle E88 (link, bridge C3 e mapeamento teclado/gamepad)">⚙ E88 Config</button>
+    <button id="btnOpenE88CfgTop" title="Avançado: transporte, bridge C3, perfil e mapeamento">⚙ Avançado</button>
     <span class="layout-tools">
       <span class="hint">Arraste pelo título · redimensione pelo canto · duplo clique maximiza</span>
       <button id="btnResetLayout" title="Restaura o layout padrão das janelas">Reordenar Padrão</button>
@@ -726,7 +731,7 @@
 
     // ===== Workspace de janelas: arrastar (título), redimensionar (canto),
     // recolher, maximizar (duplo clique no título), layout salvo. =====
-    const WIN_KEY = 'e88_win_layout_v4';
+    const WIN_KEY = 'e88_win_layout_v5';
     const WIN_DEFAULTS = {
       boxInstruments: { x: 0, y: 0, w: .185, h: .52 },
       boxScenes: { x: 0, y: .53, w: .185, h: .24 },
@@ -740,8 +745,8 @@
       boxWifi: { x: .813, y: .39, w: .187, h: .35 },
       boxMapNav: { x: .813, y: .75, w: .187, h: .25 },
       boxPs2: { x: .20, y: .08, w: .58, h: .80, collapsed: true },
-      boxE88: { x: .50, y: .07, w: .47, h: .66, collapsed: false },
-      boxE88Cfg: { x: .02, y: .05, w: .46, h: .88, collapsed: false },
+      boxE88: { x: .25, y: .05, w: .50, h: .78, collapsed: false },
+      boxE88Cfg: { x: .18, y: .04, w: .64, h: .90, collapsed: true },
     };
     let winZ = 10;
     const winEls = {};
@@ -1133,6 +1138,50 @@
       el.addEventListener('pointerup', up); el.addEventListener('pointercancel', up); el.addEventListener('lostpointercapture', up);
     }
     function e88SetSend(t) { const el = $('e88SendStatus'); if (el) el.textContent = t; }
+    window.__e88Health = { serial: null, bridge: null, native: null };
+    function e88RenderHealth() {
+      const H = window.__e88Health || {};
+      const ser = H.serial || {}, br = H.bridge || {};
+      const nat = H.native || {}, cfg = nat.config || {}, st = nat.stats || {};
+      const serOk = !!ser.connected;
+      const wifiOk = !!(br.wifi && br.state === 'connected');
+      const linkOn = !!(cfg.enabled && nat.running);
+      const tx = Number(st.tx || 0), rx = Number(st.rx || 0);
+      const rows = [
+        ['e88H1', serOk, 'Base ↔ C3 (USB)',
+          serOk ? `OK · ${ser.port || 'COM6'}`
+                : 'SEM CONEXÃO — confira o cabo USB do C3 na 183 e a porta COM6 em ⚙ Avançado'],
+        ['e88H2', wifiOk, 'C3 ↔ Drone (Wi‑Fi)',
+          wifiOk ? `OK · ${br.ssid || ''}${br.ip && br.ip !== '-' ? ' · IP ' + br.ip : ''}`
+                 : `NÃO CONECTADO — ligue o drone (luzes piscando); persistindo, ⚙ Avançado → Escanear Wi‑Fi (C3) → selecione a rede → Conectar`],
+        ['e88H3', !!(linkOn && rx > 0), 'C3 pareado / link E88',
+          (linkOn && rx > 0) ? `OK · pareado e respondendo (${tx} tx / ${rx} rx)`
+            : (linkOn ? `Link ligado sem resposta do drone (${tx} tx) — aperte ⏻ LIGAR / PAREAR; confira o drone ligado`
+                      : 'NÃO pareado — aperte ⏻ LIGAR / PAREAR (faz C3 + bridge + calibração + unlock)')],
+      ];
+      rows.forEach(([id, ok, title, msg]) => {
+        const el = $(id); if (!el) return;
+        el.className = 'e88-hrow ' + (ok ? 'ok' : 'bad');
+        el.innerHTML = `<span>${ok ? '✅' : '❌'}</span><span><b>${title}:</b> ${msg}</span>`;
+      });
+      if ($('e88CtrlState')) $('e88CtrlState').textContent = (linkOn && rx > 0) ? 'PRONTO' : (linkOn ? 'LINK ON' : 'LINK OFF');
+    }
+    async function e88LigarDrone() {
+      e88SetSend('Ligando... conectando C3 + bridge + link');
+      const r = await postApi('/api/e88/ligar', {});
+      const d = (r && r.data) || {};
+      if (r && r.ok && d.ok) {
+        const tr = d.transport === 'c3' ? 'bridge C3' : 'UDP direto';
+        const steps = ((d.native && d.native.steps) || []).map(s => s.action).join(' → ');
+        e88SetSend(`PRONTO (${tr}) — empurre ▲ SUBIR p/ ligar motor` + (steps ? ` [${steps}]` : ''));
+        if (typeof log === 'function') log(`Ligar drone OK (${tr}): ${steps}`, 'INFO');
+      } else {
+        e88SetSend('Não conectou — veja ⚙ Avançado (drone/C3/rede)');
+        if (typeof log === 'function') log('Ligar drone falhou: ' + (d.detail || d.hint || d.error || 'sem resposta'), 'WARN');
+      }
+      e88LoadLinkStatus(); e88LoadBridgeStatus();
+      return r;
+    }
     function e88PanelOpen() {
       const p = $('boxE88');
       return !!(p && !p.classList.contains('collapsed') && p.style.display !== 'none');
@@ -1151,8 +1200,9 @@
     async function e88Action(action) {
       const nativeAction = (name) => postApi('/api/e88/native/action', { action: name });
       let r = null;
-      if (action === 'start_pair') r = await postApi('/api/start', {});
+      if (action === 'start_pair') r = await e88LigarDrone();
       else if (action === 'unlock_props') r = await postApi('/api/unlock', {});
+      else if (action === 'subir_motor') r = await postApi('/api/rc/pulse', { axis: 'throttle', direction: 'up', value: 0.45, duration_ms: 1300 });
       else if (action === 'takeoff') r = await postApi('/api/takeoff', { alt_m: 1.5 });
       else if (action === 'land') r = await postApi('/api/land', {});
       else if (action === 'hover') r = await postApi('/api/hover', {});
@@ -1179,10 +1229,10 @@
         else if (action === 'altitude_toggle') { e88Toggles.altitudeHold = !e88Toggles.altitudeHold; name = e88Toggles.altitudeHold ? 'altitude_hold_on' : 'altitude_hold_off'; }
         r = await nativeAction(name);
       }
-      const ok = !!(r && r.ok);
+      const ok = !!(r && r.ok) && !(r && r.data && r.data.accepted === false);
       const d = (r && r.data) || {};
       if (d.trim) e88RenderTrim(d.trim);
-      const detail = ok ? (d.native && d.native.ok === false ? `nativo: ${d.native.error}` : (d.action || d.cmd || action)) : (d.detail || d.error || `HTTP ${r ? r.status : '?'}`);
+      const detail = ok ? (d.native && d.native.ok === false ? `nativo: ${d.native.error}` : (d.action || d.cmd || action)) : (d.reason || d.detail || d.error || `HTTP ${r ? r.status : '?'}`);
       e88SetSend(`${ok ? 'ok' : 'falha'}: ${action}${ok ? '' : ' ' + detail}`);
       if (typeof log === 'function') log(`E88 ${action}: ${ok ? 'ok' : 'falha ' + detail}`, ok ? 'INFO' : 'WARN');
     }
@@ -1282,6 +1332,8 @@
       try {
         const r = await fetch(`${apiBase()}/api/e88/native/status`); if (!r.ok) return;
         const s = await r.json(), c = s.config || {};
+        window.__e88Health.native = s;
+        e88RenderHealth();
         e88LinkInfo = { enabled: !!c.enabled, profile: c.profile, actions: s.actions || [], profiles: s.profiles || {} };
         if ($('e88Profile') && c.profile && document.activeElement !== $('e88Profile')) $('e88Profile').value = c.profile;
         if ($('e88Host') && c.host && document.activeElement !== $('e88Host')) $('e88Host').value = c.host;
@@ -1292,13 +1344,14 @@
         const spec = (s.profiles || {})[($('e88Profile') && $('e88Profile').value) || c.profile] || {};
         if ($('e88Transport') && c.transport && document.activeElement !== $('e88Transport')) $('e88Transport').value = c.transport;
         if ($('e88LinkStatus')) {
-          const trTxt = (c.transport === 'c3') ? 'via bridge C3 USB' : 'direto da base (UDP)';
+          const trTxt = (c.transport === 'c3') ? 'C3 USB' : 'UDP direto';
+          const alive = s.stats && s.stats.tx > 0;
           $('e88LinkStatus').textContent = e88LinkInfo.enabled
-            ? `LIGADO · ${trTxt} · ${c.profile} → ${c.host}:${c.port} (${(s.stats && s.stats.tx) || 0} tx, ${(s.stats && s.stats.rx) || 0} rx)`
-            : `desligado · ${trTxt} · ${c.profile || '--'} (${spec.label || ''})`;
+            ? `LIGADO (${trTxt}${alive ? ` · tx ${s.stats.tx} rx ${s.stats.rx || 0}` : ''})`
+            : 'desligado — aperte LIGAR / PAREAR';
         }
         if ($('e88LinkLed')) $('e88LinkLed').classList.toggle('on', e88LinkInfo.enabled);
-        if ($('e88CtrlState')) $('e88CtrlState').textContent = e88LinkInfo.enabled ? 'LINK ON' : 'LINK OFF';
+        e88RenderHealth();
         e88RenderTrim(s.trim);
         e88RenderActions();
       } catch {}
@@ -1330,6 +1383,8 @@
       try {
         const r = await fetch(`${apiBase()}/api/c3/bridge/status`); if (!r.ok) return;
         const d = await r.json(), b = d.bridge || {}, ser = d.serial || {};
+        window.__e88Health.serial = ser; window.__e88Health.bridge = b;
+        e88RenderHealth();
         let txt = 'serial C3 desconectada';
         if (ser.connected) {
           const oled = b.oled ? ` · OLED ${b.oled_pins || '?'} ${b.oled_size || ''}` : ' · OLED não achado';
@@ -1338,7 +1393,9 @@
         }
         if ($('e88BridgeStatus')) $('e88BridgeStatus').innerHTML = `<div class="k">Bridge C3</div><div class="v">${txt}</div>`;
         const near = Array.isArray(d.wifi_nearby) ? d.wifi_nearby : [];
-        if (ser.connected && !near.length && Date.now() - e88AutoScanAt > 20000) {
+        const cfgOpen = $('boxE88Cfg') && !$('boxE88Cfg').classList.contains('collapsed');
+        const bridgeUpNow = !!(b.wifi && b.state === 'connected');
+        if (ser.connected && cfgOpen && !bridgeUpNow && !near.length && Date.now() - e88AutoScanAt > 20000) {
           e88AutoScanAt = Date.now();
           postApi('/api/c3/bridge/scan', {}).catch(() => {});
         }
@@ -1405,7 +1462,7 @@
       };
       const bindQuick = (id, act) => { if ($(id)) $(id).onclick = () => e88Action(act); };
       bindQuick('e88QuickUnlock', 'unlock_props');
-      bindQuick('e88QuickTakeoff', 'takeoff'); bindQuick('e88QuickLand', 'land');
+      bindQuick('e88QuickTakeoff', 'subir_motor'); bindQuick('e88QuickLand', 'land');
       bindQuick('e88QuickEmerg', 'emergency_stop'); bindQuick('e88QuickHover', 'hover');
       bindQuick('e88QuickRtl', 'rtl'); bindQuick('e88QuickCal', 'calibrate_gyro');
       bindQuick('e88QuickCamera', 'camera_toggle'); bindQuick('e88QuickHeadless', 'headless_toggle');
@@ -1995,12 +2052,9 @@
       }
     }
     if ($('btnStartDrone')) $('btnStartDrone').onclick = async () => {
-      const r = await postApi('/api/start', {});
-      const d = r.data || {};
-      if (r.ok && d.ok) {
-        if ($('startHint')) $('startHint').innerHTML = `<div class="k">Início</div><div class="v">Pareado/armado (${d.mode}) — agora ▲ Subir</div>`;
-        log(`Ligar/Parear OK: armado=${d.armed} modo=${d.mode}` + (d.native ? ` · nativo=${d.native.ok ? 'ok' : d.native.error}` : '') + (d.sent_to_drone ? ' · enviado ao drone' : ' · sem drone falando em UDP'), 'INFO');
-      } else cmdLog(r, 'Ligar/Parear');
+      const r = await e88LigarDrone();
+      const d = (r && r.data) || {};
+      if ($('startHint')) $('startHint').innerHTML = `<div class="k">Início</div><div class="v">${r && r.ok && d.ok ? 'PRONTO — agora ▲ Subir' : 'não conectou (veja ⚙ Avançado)'}</div>`;
     };
     if ($('btnThrUp')) $('btnThrUp').onclick = () => rcPulse('throttle', 'up', 'Subir');
     if ($('btnThrDown')) $('btnThrDown').onclick = () => rcPulse('throttle', 'down', 'Descer');
@@ -3966,66 +4020,52 @@
       <div class="e88-remote">
         <div class="e88-ctrl-head">
           <div class="kv" style="flex:1"><div class="k">Link E88</div><div id="e88LinkStatus" class="v">desligado</div></div>
-          <button id="btnOpenE88Cfg" title="Configuração do link, bridge C3 e mapeamento de teclado/gamepad">⚙ Config / Mapeamento</button>
+          <button id="btnOpenE88Cfg" title="Avançado: transporte, bridge C3, perfil e mapeamento">⚙ Avançado</button>
+        </div>
+        <div id="e88Health">
+          <div class="e88-hrow" id="e88H1"><span>⏳</span><span><b>Base ↔ C3 (USB):</b> verificando...</span></div>
+          <div class="e88-hrow" id="e88H2"><span>⏳</span><span><b>C3 ↔ Drone (Wi‑Fi):</b> verificando...</span></div>
+          <div class="e88-hrow" id="e88H3"><span>⏳</span><span><b>C3 pareado / link E88:</b> verificando...</span></div>
         </div>
         <div class="e88-controller">
           <div class="e88-ctrl-head">
-            <span class="e88-logo">E88 PRO <small>controle simulado · 2.4G / Wi-Fi</small></span>
+            <span class="e88-logo">E88 PRO <small>controle</small></span>
             <span style="font-size:11px;color:#9fb3c8"><span id="e88LinkLed" class="e88-led"></span><span id="e88CtrlState">LINK OFF</span></span>
           </div>
           <div class="e88-ctrl-main">
             <div class="e88-stick-wrap">
               <div class="e88-stick e88-stick-big" id="e88StickL"><div class="e88-knob e88-knob-big" id="e88KnobL"></div></div>
-              <div class="e88-stick-cap">◀ YAW · THROTTLE · ▶<br>analógico esquerdo</div>
+              <div class="e88-stick-cap">◀ YAW · THROTTLE · ▶</div>
+              <div class="e88-mini-row" style="grid-template-columns:1fr 1fr;margin-top:4px">
+                <button id="e88TrimPitchFwd" title="Trim para frente (pitch +)">Trim ▲</button>
+                <button id="e88TrimPitchBack" title="Trim para trás (pitch -)">Trim ▼</button>
+              </div>
             </div>
             <div class="e88-center-col">
-              <button id="btnStartDrone" class="e88-btn-power" title="Simula o botão do controle com as luzes piscando: calibrar giro (0x80) e depois unlock (0x40) + arma o controle">⏻ LIGAR / PAREAR</button>
-              <button id="e88QuickUnlock" class="e88-btn-unlock" title="Destravar hélices (unlock 0x40, 800 ms) sem decolar — arma e envia o flag ao drone">🔓 DESTRAVAR HÉLICE</button>
-              <button id="e88QuickTakeoff" class="e88-btn-takeoff" title="Decolar">▲ DECOLAR</button>
+              <button id="btnStartDrone" class="e88-btn-power" title="Liga e pareia o drone: conecta C3 + bridge + link + calibra giro (0x80) + destrava hélice (0x40)">⏻ LIGAR / PAREAR</button>
+              <button id="e88QuickUnlock" class="e88-btn-unlock" title="Destravar hélices (unlock 0x40, 800 ms) sem decolar">🔓 DESTRAVAR HÉLICE</button>
+              <button id="e88QuickTakeoff" class="e88-btn-takeoff" title="Empurra o throttle para cima e liga os motores">▲ SUBIR / LIGAR MOTOR</button>
               <button id="e88QuickLand" class="e88-btn-land" title="Pousar">▼ POUSAR</button>
               <button id="e88QuickEmerg" class="e88-btn-emerg" title="Emergência: corta motores">■ EMERGÊNCIA</button>
-              <div class="e88-mini-row">
-                <button id="e88QuickHover" title="Pairar">Pairar</button>
-                <button id="e88QuickRtl" title="Retornar">RTL</button>
-                <button id="e88QuickCal" title="Calibrar giroscópio">Calib.</button>
-              </div>
             </div>
             <div class="e88-stick-wrap">
               <div class="e88-stick e88-stick-big" id="e88StickR"><div class="e88-knob e88-knob-big" id="e88KnobR"></div></div>
-              <div class="e88-stick-cap">▲ PITCH · ROLL ▼<br>analógico direito</div>
+              <div class="e88-stick-cap">▲ PITCH · ROLL ▼</div>
             </div>
           </div>
-          <div class="e88-mini-row" style="margin-top:8px">
-            <button id="e88QuickCamera" title="Trocar câmera">Câmera</button>
-            <button id="e88QuickHeadless" title="Headless">Headless</button>
-            <button id="e88QuickAlt" title="Altitude hold">Alt. hold</button>
-            <button id="e88QuickFlip" title="Flip">Flip</button>
-            <button id="e88QuickStop" title="Stop flight">Stop flight</button>
-            <button id="e88TestNeutral" title="Soltar stick (neutro)">Neutro</button>
-          </div>
-          <div class="e88-mini-row" style="margin-top:6px;grid-template-columns:repeat(4,1fr)" title="Trim: desloca o neutro dos eixos (como o trim do controle físico)">
-            <button id="e88TrimPitchFwd" title="Trim para frente (pitch +)">Trim ▲ Frente</button>
-            <button id="e88TrimPitchBack" title="Trim para trás (pitch -)">Trim ▼ Trás</button>
-            <button id="e88TrimRollL" title="Trim roll esquerda">Trim ◀</button>
-            <button id="e88TrimRollR" title="Trim roll direita">Trim ▶</button>
-            <button id="e88TrimYawL" title="Trim yaw esquerda">Trim ↺</button>
-            <button id="e88TrimYawR" title="Trim yaw direita">Trim ↻</button>
-            <button id="e88TrimReset" title="Zerar trim">Trim reset</button>
-          </div>
-          <div id="e88TrimOut" class="kv"><div class="k">Trim</div><div class="v">P:0.00 R:0.00 Y:0.00 T:0.00</div></div>
         </div>
-        <div id="e88StickOut" class="kv"><div class="k">Stick</div><div class="v">T:0.00 Y:0.00 P:0.00 R:0.00</div></div>
-        <div class="kv"><div class="k">Envio</div><div id="e88SendStatus" class="v">aguardando</div></div>
-        <div class="e88-actions" id="e88Actions" style="margin-top:2px"></div>
+        <div class="kv"><div class="k">Status</div><div id="e88SendStatus" class="v">aperte LIGAR / PAREAR</div></div>
+        <div id="e88TrimOut" class="kv" style="display:none"></div>
+        <div id="e88StickOut" class="kv" style="display:none"></div>
       </div>
     </div>
   </section>
 
-  <section id="boxE88Cfg" class="panel e88-panel" data-title="Controle E88 — Configuração &amp; Mapeamento" aria-label="Configuração do Controle E88">
+  <section id="boxE88Cfg" class="panel e88-panel" data-title="Controle E88 — Avançado" aria-label="Configuração do Controle E88">
     <div class="panel-bd win-scroll">
       <div class="e88-remote">
         <div class="e88-ctrl-head">
-          <span style="font-weight:700;font-size:12px;color:#e6eef8">Link E88 nativo (comandos)</span>
+          <span style="font-weight:700;font-size:12px;color:#e6eef8">Avançado — link, bridge, extras e mapeamento</span>
           <button id="btnCloseE88Cfg">Recolher</button>
         </div>
         <div class="grid2">
@@ -4042,22 +4082,22 @@
         </div>
         <div class="grid2">
           <label>Transporte dos comandos
-            <select id="e88Transport" title="Padrão: base conectada direto no drone (UDP). Alternativa opcional: bridge pelo ESP32-C3 via USB quando o S3 estiver ausente">
+            <select id="e88Transport" title="Padrão: base conectada direto no drone (UDP). Alternativa: bridge pelo ESP32-C3 via USB">
               <option value="udp">Direto da base (UDP) — padrão</option>
-              <option value="c3">Bridge ESP32-C3 USB (S3 ausente)</option>
+              <option value="c3">Bridge ESP32-C3 USB</option>
             </select>
           </label>
           <label>Porta COM do C3 <input id="e88C3Port" value="COM6" /></label>
         </div>
         <div class="grid2">
-          <label style="font-size:10px;color:#94a3b8;display:flex;align-items:center;gap:4px"><input id="e88AllowFlight" type="checkbox" /> Permitir comandos de voo</label>
+          <label style="font-size:10px;color:#94a3b8;display:flex;align-items:center;gap:4px"><input id="e88AllowFlight" type="checkbox" checked /> Permitir comandos de voo</label>
           <label style="font-size:10px;color:#94a3b8;display:flex;align-items:center;gap:4px"><input id="e88Deadman" type="checkbox" checked /> Deadman 300 ms</label>
         </div>
         <div class="grid2">
           <button id="e88LinkConnect" class="primary">Ligar link E88</button>
           <button id="e88LinkDisconnect" class="warn">Desligar link</button>
         </div>
-        <div class="panel-title" style="margin-top:4px">Bridge ESP32-C3 (opcional — comandos + vídeo pelo USB; S3 ausente)</div>
+        <div class="panel-title" style="margin-top:4px">Bridge ESP32-C3 (comandos + vídeo pelo USB)</div>
         <div class="grid2">
           <label>Redes vistas pelo C3
             <select id="e88BridgeScanSel"><option value="">— escanear Wi‑Fi —</option></select>
@@ -4065,16 +4105,36 @@
           <button id="e88BridgeScan" class="primary" title="Pede ao C3 para escanear o Wi‑Fi e listar o AP do drone">Escanear Wi‑Fi (C3)</button>
         </div>
         <div class="grid2">
-          <label>Wi-Fi do drone (SSID) <input id="e88BridgeSsid" placeholder="ex: E88PRO-XXXX" /></label>
+          <label>Wi-Fi do drone (SSID) <input id="e88BridgeSsid" placeholder="ex: WIFI-UFO-XXXX" /></label>
           <label>Senha do Wi-Fi <input id="e88BridgePass" type="password" /></label>
           <label>Porta UDP comandos <input id="e88BridgeCmdPort" type="number" value="7099" /></label>
           <label>Porta UDP vídeo <input id="e88BridgeVideoPort" type="number" value="8888" /></label>
         </div>
         <div class="grid2">
-          <button id="e88BridgeApply" class="primary" title="Conecta a serial do C3, entra no Wi-Fi escolhido e liga o link E88 pelo bridge C3 automaticamente">Conectar</button>
+          <button id="e88BridgeApply" class="primary" title="Conecta a serial do C3, entra no Wi-Fi escolhido e liga o link E88 pelo bridge C3">Conectar</button>
           <button id="e88BridgeTest" title="Liga/desliga a função telemetry_test do firmware do C3 (somente teste)">Teste telemetria C3: OFF</button>
         </div>
         <div id="e88BridgeStatus" class="kv"><div class="k">Bridge C3</div><div class="v">serial desconectada</div></div>
+        <div class="panel-title" style="margin-top:6px">Extras do controle</div>
+        <div class="e88-mini-row">
+          <button id="e88QuickHover" title="Pairar">Pairar</button>
+          <button id="e88QuickRtl" title="Retornar">RTL</button>
+          <button id="e88QuickCal" title="Calibrar giroscópio">Calib.</button>
+          <button id="e88QuickCamera" title="Trocar câmera">Câmera</button>
+          <button id="e88QuickHeadless" title="Headless">Headless</button>
+          <button id="e88QuickAlt" title="Altitude hold">Alt. hold</button>
+          <button id="e88QuickFlip" title="Flip">Flip</button>
+          <button id="e88QuickStop" title="Stop flight">Stop flight</button>
+          <button id="e88TestNeutral" title="Soltar stick (neutro)">Neutro</button>
+        </div>
+        <div class="e88-mini-row" style="grid-template-columns:repeat(4,1fr)" title="Trim dos eixos (desloca o neutro)">
+          <button id="e88TrimRollL" title="Trim roll esquerda">Trim ◀</button>
+          <button id="e88TrimRollR" title="Trim roll direita">Trim ▶</button>
+          <button id="e88TrimYawL" title="Trim yaw esquerda">Trim ↺</button>
+          <button id="e88TrimYawR" title="Trim yaw direita">Trim ↻</button>
+          <button id="e88TrimReset" title="Zerar trim">Trim reset</button>
+        </div>
+        <div class="e88-actions" id="e88Actions" style="margin-top:2px"></div>
         <div class="panel-title" style="margin-top:6px">Teclado e gamepad (salvo no banco)</div>
         <div style="max-height:230px;overflow:auto" id="e88BindList"></div>
         <div class="grid2">

@@ -51,7 +51,7 @@ class Esp32C3SerialBridge:
             return {"ok": False, "error": self.last_error}
         self.disconnect()
         try:
-            ser = serial.Serial(port=port, baudrate=int(baudrate), timeout=0.25, write_timeout=0.35)
+            ser = serial.Serial(port=port, baudrate=int(baudrate), timeout=0.25, write_timeout=0.15)
         except Exception as exc:
             self.last_error = str(exc)
             self.connected = False
@@ -88,30 +88,36 @@ class Esp32C3SerialBridge:
         with self._lock:
             if not self.connected or self._ser is None:
                 return False
-            try:
-                self._ser.write(line)
-                self._ser.flush()
-                self.tx_count += 1
-                self.last_tx_ts = time.time()
-                return True
-            except Exception as exc:
+            ser = self._ser
+        # Escrita FORA do lock: o leitor (rx_loop) nunca fica esperando um write timeout.
+        try:
+            ser.write(line)
+            ser.flush()
+        except Exception as exc:
+            msg = str(exc).lower()
+            with self._lock:
                 self.last_error = str(exc)
-                msg = str(exc).lower()
-                # Timeout de escrita = C3 ocupado (Wi-Fi/scan) e buffer USB cheio:
-                # NAO derruba a serial; descarta o buffer de saida e tenta no proximo tick.
-                if "timeout" in msg:
-                    try:
-                        self._ser.reset_output_buffer()
-                    except Exception:
-                        pass
-                    return False
-                # Porta realmente caiu/replugou: mantem o estado para o usuario reconectar.
+            # Timeout de escrita = C3 ocupado (Wi-Fi/scan) e buffer USB cheio:
+            # NAO derruba a serial; descarta o buffer de saida e tenta no proximo tick.
+            if "timeout" in msg:
                 try:
-                    if not self._ser.is_open:
-                        self.connected = False
+                    ser.reset_output_buffer()
                 except Exception:
-                    self.connected = False
+                    pass
                 return False
+            try:
+                if not ser.is_open:
+                    with self._lock:
+                        self.connected = False
+            except Exception:
+                with self._lock:
+                    self.connected = False
+            return False
+        with self._lock:
+            self.tx_count += 1
+            self.last_tx_ts = time.time()
+            self.last_error = None
+        return True
 
     def _rx_loop(self) -> None:
         buf = bytearray()
