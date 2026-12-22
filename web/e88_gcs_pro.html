@@ -328,6 +328,7 @@
             <img id="povDroneCam" alt="Câmera UDP do Drone" style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover;pointer-events:none;opacity:0.40" />
             <canvas id="povThree" class="fill" style="position:relative;z-index:2"></canvas>
             <div id="povHud" style="position:absolute;left:8px;top:8px;z-index:3;pointer-events:none;background:rgba(8,12,18,.72);color:#7ef0d4;font-size:11px;font-family:ui-monospace,Consolas,monospace;padding:5px 8px;border-radius:6px;border:1px solid rgba(126,240,212,.35)">POV câmera + modelo rastreado: aguardando cena mapeada</div>
+            <canvas id="axesDial" width="300" height="300" style="position:absolute;right:8px;bottom:8px;z-index:5;pointer-events:none;width:150px;height:150px;background:rgba(8,14,22,.60);border:1px solid rgba(126,240,212,.35);border-radius:10px"></canvas>
           </div>
           <div class="mission-bar">
             <button id="btnMission3dPick" class="primary">+ WP 3D (Clique)</button>
@@ -929,6 +930,48 @@
     scene3d.add(route3dGroup);
     const anchor3dGroup = new THREE.Group();
     scene3d.add(anchor3dGroup);
+    // Marcador da camera-drone (pose atual do EKF) em relacao ao modelo: cone na direcao do
+    // olhar + esfera no centro + rotulo. Visivel no Orbit/Top-Down (no POV a camera E a propria).
+    const droneGroup3d = new THREE.Group();
+    droneGroup3d.rotation.order = 'YXZ';
+    droneGroup3d.add(new THREE.AxesHelper(1.8));  // giroscopio 3D: eixos do corpo do drone (sem cone/esfera)
+    scene3d.add(droneGroup3d);
+    const droneLabel3d = _makeAnchorLabel('DRONE', '#ffb066');
+    droneLabel3d.scale.set(2.4, 0.32, 1);
+    scene3d.add(droneLabel3d);
+    const droneLinkGeo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]);
+    const droneLink3d = new THREE.Line(droneLinkGeo, new THREE.LineBasicMaterial({ color: 0xff8c1a, transparent: true, opacity: 0.55 }));
+    scene3d.add(droneLink3d);
+    // Bussola 3D no modelo: anel cardinal no solo sob o drone + agulha do rumo (yaw do EKF).
+    function _makeTextSprite(txt, colorCss, scale = 0.85) {
+      const c = document.createElement('canvas'); c.width = c.height = 128;
+      const g = c.getContext('2d');
+      g.font = '800 72px ui-monospace, Consolas, monospace'; g.textAlign = 'center'; g.textBaseline = 'middle';
+      g.lineWidth = 10; g.strokeStyle = 'rgba(8,14,22,.85)'; g.strokeText(txt, 64, 68);
+      g.fillStyle = colorCss; g.fillText(txt, 64, 68);
+      const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(c), transparent: true, depthTest: false, depthWrite: false }));
+      sp.scale.set(scale, scale, 1); sp.renderOrder = 25;
+      return sp;
+    }
+    const compassGroup3d = new THREE.Group();
+    const compassRing = new THREE.Mesh(new THREE.TorusGeometry(3.0, 0.045, 8, 72), new THREE.MeshBasicMaterial({ color: 0xffb066, transparent: true, opacity: 0.9 }));
+    compassRing.rotation.x = Math.PI / 2;
+    compassGroup3d.add(compassRing);
+    for (const [t, x, z, col] of [['N', 0, -3.7, '#ff5f56'], ['S', 0, 3.7, '#f2f5f7'], ['E', 3.7, 0, '#58a6ff'], ['O', -3.7, 0, '#58a6ff'],
+                                  ['NE', 2.62, -2.62, '#aebfd2'], ['SE', 2.62, 2.62, '#aebfd2'], ['SO', -2.62, 2.62, '#aebfd2'], ['NO', -2.62, -2.62, '#aebfd2']]) {
+      const sp = _makeTextSprite(t, col, t.length > 1 ? 0.45 : 0.55);
+      sp.position.set(x, 0.25, z);
+      compassGroup3d.add(sp);
+    }
+    const needleGroup3d = new THREE.Group();
+    const needleCone = new THREE.Mesh(new THREE.ConeGeometry(0.20, 2.4, 12), new THREE.MeshBasicMaterial({ color: 0xff5f56 }));
+    needleCone.rotation.x = -Math.PI / 2; needleCone.position.set(0, 0.06, -1.2);
+    needleGroup3d.add(needleCone);
+    const needleTail = new THREE.Mesh(new THREE.ConeGeometry(0.14, 1.1, 12), new THREE.MeshBasicMaterial({ color: 0xf2f5f7 }));
+    needleTail.rotation.x = Math.PI / 2; needleTail.position.set(0, 0.06, 0.55);
+    needleGroup3d.add(needleTail);
+    compassGroup3d.add(needleGroup3d);
+    scene3d.add(compassGroup3d);
     let cloudPointsObj = null;
     let meshSurfaceObj = null;
 
@@ -1487,6 +1530,56 @@
       drawCompass();
     }
 
+    // Mostrador de eixos do Orbit: tripe X/Y/Z do mundo projetado na vista atual
+    // (X=lado/leste, Y=cima, Z=sul/frente) + nome da vista (TOPO/BAIXO/LADO/FRENTE).
+    function drawAxesDial() {
+      const cv = $('axesDial');
+      if (!cv) return;
+      const x = cv.getContext('2d');
+      const W = cv.width, H = cv.height, cx = W / 2, cy = H / 2 - 14, R = W * 0.34;
+      x.clearRect(0, 0, W, H);
+      cam3d.updateMatrixWorld();
+      const e = cam3d.matrixWorld.elements;
+      const right = [e[0], e[1], e[2]], up = [e[4], e[5], e[6]], back = [e[8], e[9], e[10]];
+      x.font = '800 21px ui-monospace, Consolas, monospace'; x.textAlign = 'center'; x.textBaseline = 'middle';
+      const axes = [
+        { d: [1, 0, 0], col: '#ff5f56', lab: 'X' },
+        { d: [0, 1, 0], col: '#7ee787', lab: 'Y' },
+        { d: [0, 0, 1], col: '#58a6ff', lab: 'Z' },
+        { d: [0, 0, -1], col: '#58a6ff', lab: 'F' },
+      ];
+      for (const ax of axes) {
+        const sx = ax.d[0] * right[0] + ax.d[1] * right[1] + ax.d[2] * right[2];
+        const sy = -(ax.d[0] * up[0] + ax.d[1] * up[1] + ax.d[2] * up[2]);
+        const depth = ax.d[0] * back[0] + ax.d[1] * back[1] + ax.d[2] * back[2];
+        const ex = cx + sx * R, ey = cy + sy * R;
+        x.globalAlpha = depth > 0 ? 0.38 : 0.95;
+        x.strokeStyle = ax.col; x.fillStyle = ax.col; x.lineWidth = 4; x.lineCap = 'round';
+        x.beginPath(); x.moveTo(cx, cy); x.lineTo(ex, ey); x.stroke();
+        const ang = Math.atan2(ey - cy, ex - cx);
+        x.beginPath();
+        x.moveTo(ex, ey);
+        x.lineTo(ex - 13 * Math.cos(ang - 0.45), ey - 13 * Math.sin(ang - 0.45));
+        x.lineTo(ex - 13 * Math.cos(ang + 0.45), ey - 13 * Math.sin(ang + 0.45));
+        x.closePath(); x.fill();
+        x.fillText(ax.lab, cx + sx * R * 1.22, cy + sy * R * 1.22);
+      }
+      x.globalAlpha = 1;
+      x.fillStyle = '#f2f5f7';
+      x.beginPath(); x.arc(cx, cy, 5, 0, 7); x.fill();
+      const vx = -back[0], vy = -back[1], vz = -back[2];
+      let vista = 'ORBIT';
+      if (Math.abs(vy) > 0.62) vista = vy < 0 ? 'TOPO' : 'BAIXO';
+      else if (Math.abs(vx) > Math.abs(vz)) vista = 'LADO';
+      else vista = 'FRENTE';
+      x.font = '800 20px ui-monospace, Consolas, monospace';
+      x.fillStyle = '#ffb066';
+      x.fillText(vista, cx, H - 26);
+      x.font = '700 14px ui-monospace, Consolas, monospace';
+      x.fillStyle = 'rgba(214,226,238,.85)';
+      x.fillText('X lado · Y cima · F frente', cx, H - 6);
+    }
+
     function clearMapGeometry() {
       if (cloudPointsObj) { scene3d.remove(cloudPointsObj); cloudPointsObj.geometry?.dispose?.(); cloudPointsObj = null; }
       if (meshSurfaceObj) { scene3d.remove(meshSurfaceObj); meshSurfaceObj.geometry?.dispose?.(); meshSurfaceObj = null; }
@@ -1587,7 +1680,11 @@
                 // Enquadra a camera na malha na primeira carga: sem isto a cena mapeada fica
                 // minuscula na camera padrao e so os cloud points aparecem (faces invisiveis).
                 state._meshFramed = true;
-                const mn = [Infinity, Infinity, Infinity], mx = [-Infinity, -Infinity, -Infinity];
+                const _ep = state.ekfPose || {};
+                const _dp = [Number.isFinite(_ep.east_m) ? _ep.east_m : 0,
+                             Number.isFinite(_ep.alt_m) ? _ep.alt_m : 1.4,
+                             -(Number.isFinite(_ep.north_m) ? _ep.north_m : 0)];
+                const mn = [_dp[0], _dp[1], _dp[2]], mx = [_dp[0], _dp[1], _dp[2]];  // inclui a posicao do drone
                 verts.forEach(v => {
                   const p = [v[0], v[2], -v[1]];
                   for (let ax = 0; ax < 3; ax++) {
@@ -2981,12 +3078,53 @@
       } else if (mode === 'top') {
         gridHelper3d.visible = true;
         controls3d.enabled = true;
-        cam3d.position.lerp(new THREE.Vector3(0, 22, 0.01), 0.1);
+        const _e2 = state.ekfPose || {};
+        const _tx = state._meshFramed ? 0 : (Number.isFinite(_e2.east_m) ? _e2.east_m : 0);
+        const _ty = Number.isFinite(_e2.alt_m) ? _e2.alt_m : 1.4;
+        const _tz = state._meshFramed ? 0.01 : -(Number.isFinite(_e2.north_m) ? _e2.north_m : 0);
+        cam3d.position.lerp(new THREE.Vector3(_tx, _ty + 22, _tz), 0.1);
         controls3d.update();
       } else {
         gridHelper3d.visible = true;
         controls3d.enabled = true;
         controls3d.update();
+      }
+      // Posicao atual da camera-drone (EKF) em relacao ao modelo (Orbit/Top-Down):
+      // cone/eixos na orientacao yaw-pitch-roll do giroscopio+bussola + linha ate o centro.
+      {
+        const e = state.ekfPose || {};
+        const ex = Number.isFinite(e.east_m) ? e.east_m : 0;
+        const ny = Number.isFinite(e.north_m) ? e.north_m : 0;
+        const az = Number.isFinite(e.alt_m) ? e.alt_m : 1.4;
+        droneGroup3d.position.set(ex, az, -ny);
+        droneGroup3d.rotation.y = -(state.imu.yaw || 0) * Math.PI / 180;
+        droneGroup3d.rotation.x = -(state.imu.pitch || 0) * Math.PI / 180;
+        droneGroup3d.rotation.z = -(state.imu.roll || 0) * Math.PI / 180;
+        droneGroup3d.visible = mode !== 'pov';
+        droneLabel3d.position.set(ex, az + 0.85, -ny);
+        droneLabel3d.visible = droneGroup3d.visible;
+        const lp = droneLinkGeo.attributes.position;
+        lp.setXYZ(0, ex, az, -ny);
+        lp.setXYZ(1, controls3d.target.x, controls3d.target.y, controls3d.target.z);
+        lp.needsUpdate = true;
+        droneLink3d.visible = droneGroup3d.visible;
+        compassGroup3d.position.set(ex, az, -ny);  // bussola junto do drone: segue E/N e altitude
+        needleGroup3d.rotation.y = -(state.imu.yaw || 0) * Math.PI / 180;
+        compassGroup3d.visible = mode !== 'pov';
+        // Sem cena mapeada, o Orbit segue a pose do EKF (telemetria: barometro/giroscopio/
+        // bussola/fluxo): camera e alvo transladam juntos, o drone fica sempre no quadro.
+        if (mode === 'orbit' && !state._meshFramed) {
+          const delta = new THREE.Vector3(ex - controls3d.target.x, az - controls3d.target.y, -ny - controls3d.target.z);
+          if (delta.lengthSq() > 0.0001) {
+            cam3d.position.add(delta);
+            controls3d.target.set(ex, az, -ny);
+          }
+        }
+        const ad = $('axesDial');
+        if (ad) {
+          ad.style.display = mode === 'pov' ? 'none' : '';
+          if (mode !== 'pov' && ((loop._tick = (loop._tick || 0) + 1) % 6 === 0)) drawAxesDial();
+        }
       }
       renderer.render(scene3d, cam3d);
       requestAnimationFrame(loop);

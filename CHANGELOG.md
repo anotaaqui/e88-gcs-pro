@@ -1,5 +1,9 @@
 # Changelog — E88 GCS Pro
 
+## 0.9.6 (2026-12-22)
+
+- Modo Orbit/Top-Down mostra a posicao atual da camera-drone em relacao ao modelo: pose do EKF (east/north/alt + yaw/pitch/roll) com eixos do corpo (AxesHelper), rotulo DRONE e linha ate o centro do modelo (alvo do Orbit); oculto no POV (onde a camera e o proprio drone). Em voo com telemetria o drone e sempre mostrado mesmo sem cena mapeada (barometro/giroscopio/bussola/fluxo via EKF): sem malha carregada o Orbit segue a pose (camera+alvo transladam juntos) e o Top-Down centra no drone. Bussola 3D que segue o drone em todos os eixos (anel cardinal N/E/S/W + agulha do rumo na altitude do drone) e mostrador de eixos no canto do painel 3D (tripe X/Y/Z projetado + vista TOPO/BAIXO/LADO/FRENTE), sem horizonte artificial no painel 3D.
+
 ## 0.9.5 (2026-12-22)
 
 - Corrige as faces invisiveis na tela: o frontend usava indices literais [0,1,2] para cada face em vez dos indices reais [q[0],q[1],q[2]] — toda a malha era desenhada repetindo os 3 primeiros vertices (patch de ~3 cm). Desligar a nuvem nao deixava nada porque a "malha" era esse patch minusculo.

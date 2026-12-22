@@ -1,4 +1,10 @@
-# E88 GCS Pro v49 (0.9.5)
+# E88 GCS Pro v49 (0.9.6)
+
+## 0.9.6 — Orbit com posição do drone, bússola 3D e mostrador de eixos
+
+- No modo Orbit/Top-Down, a pose atual da câmera-drone (EKF: leste/norte/altitude + yaw/pitch/roll) é mostrada sobre o modelo com eixos do corpo, rótulo DRONE e linha até o centro; no POV o marcador é oculto (a câmera é o próprio drone).
+- **Bússola 3D** no modelo: anel cardinal no solo sob o drone (N/NE/E/SE/S/SO/O/NO) + agulha do rumo.
+- **Mostrador de eixos** no canto do painel 3D: tripé X/Y/Z do mundo projetado na vista atual + vista dominante (TOPO/BAIXO/LADO/FRENTE). Sem horizonte artificial no painel 3D.
 
 ## 0.9.5 — Correção das faces invisíveis na tela
 

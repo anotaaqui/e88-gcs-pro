@@ -74,6 +74,12 @@ def test_faces_toggle_actually_loads_mesh():
     assert "max_faces=30000" in html
     assert "showFaces: true" in html  # faces visiveis por padrao ao abrir o app
     assert "_meshFramed" in html and "controls3d.target.set" in html  # camera enquadra a malha ao carregar
+    assert "droneGroup3d" in html and "AxesHelper" in html  # marcador da camera-drone no Orbit
+    assert "axesDial" in html and "drawAxesDial" in html and "compassGroup3d" in html  # bussola 3D + mostrador de eixos
+    assert "droneCone" not in html  # sem cone laranja no marcador do drone
+    assert "compassGroup3d.position.set(ex, az, -ny)" in html  # bussola segue o drone em X/Y/Z (altitude inclusa)
+    assert "cam3d.position.add(delta)" in html  # Orbit segue o EKF mesmo sem cena mapeada
+    assert "orbitGyro" not in html  # sem horizonte artificial no painel 3D
     # Regressao: indices literais [0,1,2] desenhava sempre os 3 primeiros vertices (patch de 3 cm)
     assert "[[q[0], q[1], q[2]], [q[0], q[2], q[3]]]" in html
 
