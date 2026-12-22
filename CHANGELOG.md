@@ -1,5 +1,9 @@
 # Changelog — E88 GCS Pro
 
+## 0.9.8 (2026-12-22)
+
+- Follow com a base ligada: botão "Travar alvo" + clique na câmera trava o objeto (snap YOLOE na classe sob o clique, ou caixa por ponto); acompanhamento por fluxo óptico Lucas-Kanade (mediana + escala) fundido em Kalman 2D de imagem, com coast na oclusão (sem re-semeear no fundo) e re-detecção YOLOE com gate que alarga no coast. Caixa colorida por estado (TRACKING/COAST/LOST) sobre a imagem. Checkbox "Controlar" liga o RC da base (yaw centraliza, pitch mantém o tamanho aparente do lock; throttle/roll zerados); prioridade manual: qualquer eixo manual do operador desliga o controle do follow na hora. Endpoints: POST /api/follow/lock, POST /api/follow/release, GET /api/follow/status, POST /api/follow/control, GET /api/follow/package (assinatura do alvo p/ debug). Follow autônomo no ESP32-S3 descartado a pedido: sem técnica embarcada robusta o suficiente p/ alvo em movimento, fica só o follow com a base ligada.
+
 ## 0.9.7 (2026-12-22)
 
 - YOLOE com 41 classes: + fogão, móvel, armário, pia, garrafa, geladeira, tomada, bancada, lustre, lâmpada, sofá, laptop (modelo/prompts em models/, fora do git; backup das 29 em yoloe-29classes_backup.*). Classes adicionadas a pedido, sem teste dedicado de detection.

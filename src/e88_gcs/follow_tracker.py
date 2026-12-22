@@ -1,0 +1,319 @@
+"""Follow (travar e seguir objeto na câmera): LK + Kalman de imagem + re-detecção YOLOE.
+
+Fluxo: clique na visão -> trava bbox/classe -> a cada frame, pontos Lucas-Kanade dentro
+da caixa sao rastreados (mediana do deslocamento) e fundidos num Kalman 2D (centro+velocidade);
+o YOLOE re-detecta periodicamente (ou ao perder) e recalibra. Na oclusao/perda, o Kalman
+faz coast (predicao) sem re-semeear pontos no oclusor; a re-detecao usa gate que alarga
+com o coast ate reaquircar.
+
+Pacote p/ o ESP32-S3 (autonomo, sem YOLO onboard): template cinza 48x48 do alvo no lock,
+histograma HSV (16 bins), tamanho da caixa e vetor ENU do alvo (quando ha profundidade) —
+o embarcado acompanha por matching do template/histograma ou pelo vetor de posicao.
+"""
+from __future__ import annotations
+
+import base64
+import math
+import threading
+
+import cv2
+import numpy as np
+
+
+class Kalman2D:
+    def __init__(self, x: float, y: float):
+        self.x = np.array([x, y, 0.0, 0.0], float)
+        self.P = np.diag([4.0, 4.0, 25.0, 25.0])
+        self.Q = np.diag([0.05, 0.05, 0.8, 0.8])
+        self.F = np.array([[1, 0, 1, 0], [0, 1, 0, 1], [0, 0, 1, 0], [0, 0, 0, 1]], float)
+        self.H = np.array([[1, 0, 0, 0], [0, 1, 0, 0]], float)
+
+    def predict(self):
+        self.x = self.F @ self.x
+        self.P = self.F @ self.P @ self.F.T + self.Q
+        return self.x[:2].copy()
+
+    def update(self, z, r_var: float = 9.0):
+        z = np.asarray(z, float)
+        yv = z - self.H @ self.x
+        R = np.diag([r_var, r_var])
+        S = self.H @ self.P @ self.H.T + R
+        try:
+            K = self.P @ self.H.T @ np.linalg.inv(S)
+        except np.linalg.LinAlgError:
+            return
+        self.x = self.x + K @ yv
+        self.P = (np.eye(4) - K @ self.H) @ self.P
+
+
+_LK = dict(winSize=(21, 21), maxLevel=3,
+           criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01))
+
+
+class FollowTracker:
+    """Trava um objeto (bbox+classe) e o segue na imagem. Thread-safe."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self.reset()
+
+    def reset(self) -> None:
+        with self._lock:
+            self.state: str = "IDLE"  # IDLE | TRACKING | COAST | LOST
+            self.bbox: list[float] | None = None
+            self.class_name: str | None = None
+            self.confidence: float | None = None
+            self.kf: Kalman2D | None = None
+            self.pts = None
+            self.coast = 0
+            self.frame_size: tuple[int, int] | None = None
+            self.lock_size: tuple[float, float] | None = None
+            self._template_b64: str | None = None
+            self._hist: list[float] | None = None
+            self._target_enu: list[float] | None = None
+            self._target_size: list[float] | None = None
+            self._last_err_px: float | None = None
+            self._prev_gray = None
+            self._frame_idx = 0
+
+    @property
+    def active(self) -> bool:
+        return self.state != "IDLE"
+
+    # ---------- lock ----------
+    def _seed_points(self, gray, box):
+        x1, y1, x2, y2 = [float(v) for v in box]
+        mask = np.zeros(gray.shape, np.uint8)
+        h, w = gray.shape[:2]
+        cv2.rectangle(mask, (max(0, int(x1 + 4)), max(0, int(y1 + 4))),
+                      (min(w - 1, int(x2 - 4)), min(h - 1, int(y2 - 4))), 255, -1)
+        if not mask.any():
+            return None
+        return cv2.goodFeaturesToTrack(gray, 120, 0.01, 8, mask=mask)
+
+    def lock(self, frame_bgr, point_xy, detections=None) -> dict:
+        with self._lock:
+            self.reset()
+            h, w = frame_bgr.shape[:2]
+            self.frame_size = (int(w), int(h))
+            px, py = float(point_xy[0]), float(point_xy[1])
+            best = None
+            for d in (detections or []):
+                b = d.get("bbox") or []
+                if len(b) != 4:
+                    continue
+                if b[0] - 2 <= px <= b[2] + 2 and b[1] - 2 <= py <= b[3] + 2:
+                    dist = math.hypot((b[0] + b[2]) / 2 - px, (b[1] + b[3]) / 2 - py)
+                    if best is None or dist < best[0]:
+                        best = (dist, d)
+            if best is not None:
+                d = best[1]
+                self.bbox = [float(v) for v in d["bbox"]]
+                self.class_name = str(d.get("class_name") or "objeto")
+                self.confidence = float(d["confidence"]) if d.get("confidence") is not None else None
+            else:
+                bw, bh = 180.0, 130.0
+                x1 = min(max(0.0, px - bw / 2), max(0.0, w - bw))
+                y1 = min(max(0.0, py - bh / 2), max(0.0, h - bh))
+                self.bbox = [x1, y1, min(float(w), x1 + bw), min(float(h), y1 + bh)]
+                self.class_name = "ponto"
+            bw = self.bbox[2] - self.bbox[0]
+            bh = self.bbox[3] - self.bbox[1]
+            self.lock_size = (bw, bh)
+            cx = (self.bbox[0] + self.bbox[2]) / 2
+            cy = (self.bbox[1] + self.bbox[3]) / 2
+            self.kf = Kalman2D(cx, cy)
+            gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+            self._prev_gray = gray
+            self._frame_idx = 0
+            self.pts = self._seed_points(gray, self.bbox)
+            self._capture_signature(frame_bgr)
+            self.state = "TRACKING" if (self.pts is not None and len(self.pts) >= 4) else "COAST"
+            self.coast = 0 if self.state == "TRACKING" else 1
+            return self._status_locked()
+
+    def _capture_signature(self, frame_bgr) -> None:
+        try:
+            x1, y1, x2, y2 = [int(v) for v in self.bbox]
+            x1, y1 = max(0, x1), max(0, y1)
+            x2 = min(frame_bgr.shape[1], max(x1 + 1, x2))
+            y2 = min(frame_bgr.shape[0], max(y1 + 1, y2))
+            crop = frame_bgr[y1:y2, x1:x2]
+            if crop.size == 0:
+                return
+            gray48 = cv2.resize(cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY), (48, 48), interpolation=cv2.INTER_AREA)
+            self._template_b64 = base64.b64encode(gray48.tobytes()).decode("ascii")
+            hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+            hist = cv2.calcHist([hsv], [0], None, [16], [0, 180]).reshape(-1).astype(float)
+            total = float(hist.sum()) or 1.0
+            self._hist = [round(float(v / total), 4) for v in hist]
+        except Exception:
+            self._template_b64 = None
+            self._hist = None
+
+    def set_target_from_depth(self, depth_points) -> None:
+        """Vetor ENU do alvo a partir dos pontos de profundidade dentro da bbox (mediana+AABB)."""
+        with self._lock:
+            if not self.active or not depth_points or self.bbox is None:
+                return
+            x1, y1, x2, y2 = self.bbox
+            inside = [p for p in depth_points if x1 - 2 <= float(p.get("u", -1)) <= x2 + 2
+                      and y1 - 2 <= float(p.get("v", -1)) <= y2 + 2]
+            if len(inside) < 6:
+                return
+            xs = np.array([float(p["x"]) for p in inside]); ys = np.array([float(p["y"]) for p in inside]); zs = np.array([float(p["z"]) for p in inside])
+            lo = [float(np.percentile(v, 5)) for v in (xs, ys, zs)]
+            hi = [float(np.percentile(v, 95)) for v in (xs, ys, zs)]
+            self._target_enu = [round((lo[i] + hi[i]) / 2, 3) for i in range(3)]
+            self._target_size = [round(max(0.15, hi[i] - lo[i]), 3) for i in range(3)]
+
+    def set_target_enu(self, center_enu, size_m) -> None:
+        """Vetor ENU do alvo (ex.: de uma âncora com volumetria): centro + tamanho em metros."""
+        with self._lock:
+            if center_enu and len(center_enu) == 3:
+                self._target_enu = [round(float(v), 3) for v in center_enu]
+            if size_m and len(size_m) == 3:
+                self._target_size = [round(max(0.15, float(v)), 3) for v in size_m]
+
+    def package(self) -> dict:
+        """Pacote compacto p/ o ESP32-S3: template 48x48 (b64) + histograma + vetor ENU (sem YOLO onboard)."""
+        with self._lock:
+            return {
+                "cls": self.class_name,
+                "template_b64": self._template_b64,
+                "template_w": 48, "template_h": 48,
+                "hist": self._hist,
+                "bbox_size_px": [round(float(self.bbox[2] - self.bbox[0]), 1), round(float(self.bbox[3] - self.bbox[1]), 1)] if self.bbox else None,
+                "desired_h_px": round(float(self.lock_size[1]), 1) if self.lock_size else None,
+                "target_enu": self._target_enu,
+                "target_size": self._target_size,
+            }
+
+    # ---------- update ----------
+    def update(self, frame_bgr, detect_fn=None, frame_idx: int = 0) -> dict:
+        with self._lock:
+            if not self.active or frame_bgr is None or frame_bgr.size == 0:
+                return self._status_locked()
+            h, w = frame_bgr.shape[:2]
+            self.frame_size = (int(w), int(h))
+            gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+            bw = self.bbox[2] - self.bbox[0]
+            bh = self.bbox[3] - self.bbox[1]
+            meas = None
+            healthy = False
+            self._frame_idx += 1
+            if self.pts is not None and len(self.pts) >= 4:
+                meas, healthy, new_pts, scale = self._lk_measure(self._prev_gray, gray)
+                if healthy:
+                    self.pts = new_pts
+                    bw = min(max(bw * scale, 0.5 * self.lock_size[0]), 2.0 * self.lock_size[0])
+                    bh = min(max(bh * scale, 0.5 * self.lock_size[1]), 2.0 * self.lock_size[1])
+            pred = self.kf.predict()
+            if meas is not None and healthy:
+                self.kf.update(meas)
+                self.coast = 0
+                self.state = "TRACKING"
+                cx, cy = float(self.kf.x[0]), float(self.kf.x[1])
+            else:
+                self.coast += 1
+                self.state = "COAST" if self.coast <= 30 else "LOST"
+                cx, cy = float(pred[0]), float(pred[1])
+                self.pts = None  # nao re-semeia durante coast (evita travar no oclusor/fundo)
+            # re-deteccao periodica / perdida (gate alarga com o coast)
+            if detect_fn is not None and (frame_idx % 15 == 0 or self.coast >= 8):
+                try:
+                    dets = detect_fn(frame_bgr) or []
+                except Exception:
+                    dets = []
+                gate = min(320.0, 100.0 + self.coast * 10.0)
+                best = None
+                for d in dets:
+                    if self.class_name and self.class_name != "ponto" and str(d.get("class_name")) != self.class_name:
+                        continue
+                    b = d.get("bbox") or []
+                    if len(b) != 4:
+                        continue
+                    dcx, dcy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
+                    dist = math.hypot(dcx - cx, dcy - cy)
+                    if dist < gate and (best is None or dist < best[0]):
+                        best = (dist, d)
+                if best is not None:
+                    d = best[1]
+                    b = d["bbox"]
+                    self.kf.update([(b[0] + b[2]) / 2, (b[1] + b[3]) / 2], r_var=16.0)
+                    cx, cy = float(self.kf.x[0]), float(self.kf.x[1])
+                    bw = 0.5 * bw + 0.5 * float(b[2] - b[0])
+                    bh = 0.5 * bh + 0.5 * float(b[3] - b[1])
+                    if d.get("confidence") is not None:
+                        self.confidence = float(d["confidence"])
+                    self.coast = 0
+                    self.state = "TRACKING"
+                    new_pts = self._seed_points(gray, [cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2])
+                    if new_pts is not None and len(new_pts) >= 4:
+                        self.pts = new_pts
+            # re-semeia so em tracking saudavel
+            if self.state == "TRACKING" and (self.pts is None or len(self.pts) < 8):
+                np_ = self._seed_points(gray, [cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2])
+                if np_ is not None and len(np_) >= 4:
+                    self.pts = np_
+            cx = min(max(cx, 0.0), float(w))
+            cy = min(max(cy, 0.0), float(h))
+            self.bbox = [cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2]
+            self._prev_gray = gray
+            return self._status_locked()
+
+    def _lk_measure(self, prev_gray, gray):
+        """Retorna (centro_medido, saudavel, novos_pontos, escala)."""
+        if self.pts is None or prev_gray is None or prev_gray.shape != gray.shape:
+            return None, False, None, 1.0
+        try:
+            nxt, status, err = cv2.calcOpticalFlowPyrLK(prev_gray, gray, self.pts, None, **_LK)
+            if nxt is None:
+                return None, False, None, 1.0
+            back, st2, _ = cv2.calcOpticalFlowPyrLK(gray, prev_gray, nxt, None, **_LK)
+        except Exception:
+            return None, False, None, 1.0
+        p0 = self.pts.reshape(-1, 2)
+        p1 = nxt.reshape(-1, 2)
+        fb = np.linalg.norm(p0 - back.reshape(-1, 2), axis=1)
+        good = (status.reshape(-1) == 1) & (st2.reshape(-1) == 1) & (fb < 1.5) & (err.reshape(-1) < 3.0)
+        if int(good.sum()) < 6 or float(good.mean()) < 0.4:
+            return None, False, None, 1.0
+        gp0, gp1 = p0[good], p1[good]
+        disp = np.median(gp1 - gp0, axis=0)
+        center = np.array([(self.bbox[0] + self.bbox[2]) / 2 + disp[0],
+                           (self.bbox[1] + self.bbox[3]) / 2 + disp[1]])
+        # escala pelo espalhamento dos pontos (limitada por frame)
+        scale = 1.0
+        try:
+            rx = float(np.std(gp1[:, 0]) / max(1e-6, np.std(gp0[:, 0])))
+            ry = float(np.std(gp1[:, 1]) / max(1e-6, np.std(gp0[:, 1])))
+            scale = float(min(1.02, max(0.98, math.sqrt(max(0.0, rx * ry)))))
+        except Exception:
+            scale = 1.0
+        return center, True, gp1.reshape(-1, 1, 2).astype(np.float32), scale
+
+    def release(self) -> dict:
+        with self._lock:
+            self.reset()
+            return self._status_locked()
+
+    def _status_locked(self) -> dict:
+        return {
+            "active": bool(self.active),
+            "state": self.state,
+            "class_name": self.class_name,
+            "confidence": self.confidence,
+            "bbox": [round(float(v), 1) for v in self.bbox] if self.bbox else None,
+            "center": [round(float(self.kf.x[0]), 1), round(float(self.kf.x[1]), 1)] if self.kf is not None else None,
+            "coast": int(self.coast),
+            "frame_size": list(self.frame_size) if self.frame_size else None,
+            "has_template": bool(self._template_b64),
+            "target_enu": self._target_enu,
+            "size_px": [round(float(self.bbox[2] - self.bbox[0]), 1), round(float(self.bbox[3] - self.bbox[1]), 1)] if self.bbox else None,
+            "lock_size_px": [round(float(self.lock_size[0]), 1), round(float(self.lock_size[1]), 1)] if self.lock_size else None,
+        }
+
+    def status_dict(self) -> dict:
+        with self._lock:
+            return self._status_locked()

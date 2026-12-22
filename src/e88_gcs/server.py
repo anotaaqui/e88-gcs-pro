@@ -39,6 +39,7 @@ from .wifi_soop import FingerprintEntry, WifiAnchor, WifiBeacon, WifiSoopManager
 from .place_recognition import PlaceGallery
 from .depth_sources import DenseSurfaceBuilder, DepthPipeline, prune_interior_points
 from .yoloe_anchors import YoloeAnchorFinder
+from .follow_tracker import FollowTracker
 from .pair_depth import (
     PairStereoMatcher,
     calibrate_mono_scale,
@@ -54,7 +55,7 @@ WEB_HTML = BASE_DIR / "web" / "e88_gcs_pro.html"
 DATA_DIR = Path(os.environ.get("E88_GCS_DATA_DIR", str(BASE_DIR / "data")))
 OTA_DIR = DATA_DIR / "ota"
 
-app = FastAPI(title="E88 GCS Pro Backend", version="0.9.6")
+app = FastAPI(title="E88 GCS Pro Backend", version="0.9.8")
 
 # Token opcional de LAN: se E88_GCS_TOKEN estiver definido, mutações exigem
 # header X-GCS-Token. Sem a variável, comportamento atual (LAN confiável).
@@ -133,6 +134,14 @@ def _restore_dense_mesh() -> bool:
         return False
 # YOLOE-26n-seg na imagem -> âncoras visuais com volumetria (bbox 2D <-> caixa 3D).
 yoloe_finder = YoloeAnchorFinder()
+# Follow: clique na câmera trava o objeto; LK+Kalman na base segue; pacote ENU/template vai p/ o ESP32-S3 seguir autônomo.
+follow_tracker = FollowTracker()
+_follow_control_enabled: bool = False
+_follow_last_frame_ts: float = 0.0
+_follow_frame_idx: int = 0
+_follow_last_yolo_s: float = 0.0
+_follow_last_cmd: dict = {}
+_follow_last_cmd_s: float = 0.0
 _last_depth_frame_ts: float = 0.0
 topology = TopologyBridgeManager()
 
@@ -691,6 +700,96 @@ async def _depth_ticker() -> None:
             pass
 
 
+# ===== Follow: trava objeto no clique (LK + Kalman + re-detecção YOLOE) =====
+def _decode_latest_frame():
+    raw = udp_receiver.latest_jpeg
+    if not raw:
+        return None
+    try:
+        return cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_COLOR)
+    except Exception:
+        return None
+
+
+def _follow_detect(frame_bgr):
+    """Re-detecção YOLOE do follow: no máx 1x/s (exceto em coast longo), p/ não travar o loop."""
+    global _follow_last_yolo_s
+    now = time.monotonic()
+    if now - _follow_last_yolo_s < 1.0 and follow_tracker.coast < 8:
+        return []
+    _follow_last_yolo_s = now
+    if not yoloe_finder.config.get("enabled"):
+        return []
+    try:
+        return yoloe_finder.detect(frame_bgr)
+    except Exception:
+        return []
+
+
+def _follow_send_rc(yaw: float, pitch: float, roll: float = 0.0, throttle: float = 0.0, force: bool = False) -> bool:
+    global _follow_last_cmd, _follow_last_cmd_s
+    cmd = {"yaw": round(float(yaw), 3), "pitch": round(float(pitch), 3),
+           "roll": round(float(roll), 3), "throttle": round(float(throttle), 3)}
+    now = time.monotonic()
+    if not force and now - _follow_last_cmd_s < 0.15:
+        return False
+    if not force and _follow_last_cmd and all(abs(cmd[k] - _follow_last_cmd.get(k, 0.0)) < 0.02 for k in cmd) \
+            and now - _follow_last_cmd_s < 1.0:
+        return False
+    req = RcSetpoint(**cmd)
+    res = controller.set_rc(req)
+    sent = False
+    if res.get("accepted"):
+        sent = udp_receiver.send_to_drone({"cmd": "rc", **req.model_dump(), "source": "follow"})
+    _follow_last_cmd = cmd
+    _follow_last_cmd_s = now
+    return bool(sent)
+
+
+def _follow_control_step(status: dict) -> None:
+    """RC do follow: yaw centraliza o alvo; pitch (frente/trás) mantém o tamanho aparente do lock."""
+    if status.get("state") == "LOST" or not status.get("center") or not status.get("frame_size"):
+        _follow_send_rc(0.0, 0.0, force=True)
+        return
+    w, h = status["frame_size"]
+    cx, cy = status["center"]
+    err_x = (float(cx) - w / 2.0) / max(1.0, w / 2.0)  # -1..1 (alvo à direita = +)
+    yaw = 0.0 if abs(err_x) < 0.07 else max(-0.6, min(0.6, 0.6 * err_x))
+    pitch = 0.0
+    size, lock = status.get("size_px") or [], status.get("lock_size_px") or []
+    if len(size) == 2 and len(lock) == 2 and lock[1] > 5:
+        ratio = float(size[1]) / float(lock[1])
+        if ratio > 1.18:
+            pitch = -0.30  # grande demais/perto: recua
+        elif ratio < 0.85:
+            pitch = 0.30   # pequeno/longe: avança
+    _follow_send_rc(yaw, pitch)
+
+
+async def _follow_ticker() -> None:
+    """Loop do follow na base: frame novo da câmera -> tracker (LK/Kalman/YOLOE) -> RC opcional."""
+    global _follow_last_frame_ts, _follow_frame_idx
+    while True:
+        await asyncio.sleep(0.08)
+        try:
+            if not follow_tracker.active:
+                continue
+            ts = udp_receiver.latest_frame_ts
+            if not ts or ts == _follow_last_frame_ts:
+                continue
+            _follow_last_frame_ts = ts
+            img = _decode_latest_frame()
+            if img is None:
+                continue
+            _follow_frame_idx += 1
+            detect_fn = _follow_detect if yoloe_finder.config.get("enabled") else None
+            status = follow_tracker.update(img, detect_fn=detect_fn, frame_idx=_follow_frame_idx)
+            if _follow_control_enabled:
+                _follow_control_step(status)
+        except Exception:
+            pass
+
+
 # ===== Captura em par (pseudo-estéreo): baseline EKF/flow + disparidade =====
 class PairProcessRequest(BaseModel):
     image1_b64: str
@@ -1078,6 +1177,7 @@ async def on_startup() -> None:
     _main_loop = asyncio.get_running_loop()
     asyncio.create_task(_status_ticker())
     asyncio.create_task(_depth_ticker())
+    asyncio.create_task(_follow_ticker())
     host = os.getenv("E88_UDP_HOST", "0.0.0.0")
     port = int(os.getenv("E88_UDP_PORT", "8888"))
     await udp_receiver.start(host=host, port=port)
@@ -1341,8 +1441,91 @@ def api_mode(req: ModeRequest) -> dict:
     return {**controller.set_mode(req.mode), **_link(sent)}
 
 
+class FollowLockRequest(BaseModel):
+    x: float
+    y: float
+
+
+class FollowControlRequest(BaseModel):
+    enabled: bool
+
+
+def _follow_fill_target_enu() -> dict | None:
+    """Preenche alvo ENU do follow a partir de âncora com volumetria da mesma classe (se houver)."""
+    st = follow_tracker.status_dict()
+    if not st.get("active"):
+        return None
+    cls = st.get("class_name")
+    ref_lat, ref_lon = controller.state.ref_lat, controller.state.ref_lon
+    if ref_lat is None or ref_lon is None:
+        return st.get("target_enu")
+    from .geo import latlon_to_enu
+    for a in controller.anchors.anchors.values():
+        if str(getattr(a, "class_name", "")) != str(cls):
+            continue
+        sm = getattr(a, "size_m", None)
+        if not sm or len(sm) != 3:
+            continue
+        e, n, u = latlon_to_enu(a.lat, a.lon, a.z, ref_lat, ref_lon, controller.state.ref_alt or 0.0)
+        follow_tracker.set_target_enu([e, n, u], [float(v) for v in sm])
+        return follow_tracker.package().get("target_enu")
+    return st.get("target_enu")
+
+
+@app.post("/api/follow/lock")
+def api_follow_lock(req: FollowLockRequest) -> dict:
+    """Trava o objeto sob o clique (x,y em pixel da imagem da câmera): YOLOE snap + LK/Kalman."""
+    frame = _decode_latest_frame()
+    if frame is None:
+        raise HTTPException(status_code=422, detail="Sem frame da câmera (UDP/RTSP): não dá para travar o alvo.")
+    dets = []
+    if yoloe_finder.config.get("enabled"):
+        try:
+            dets = yoloe_finder.detect(frame)
+        except Exception:
+            dets = []
+    status = follow_tracker.lock(frame, (req.x, req.y), dets)
+    _follow_fill_target_enu()
+    return {"ok": True, **follow_tracker.status_dict(), "package": follow_tracker.package()}
+
+
+@app.post("/api/follow/release")
+def api_follow_release() -> dict:
+    global _follow_control_enabled
+    was = _follow_control_enabled
+    status = follow_tracker.release()
+    _follow_control_enabled = False
+    if was:
+        _follow_send_rc(0.0, 0.0, force=True)
+    return {"ok": True, **status, "control_enabled": False}
+
+
+@app.get("/api/follow/status")
+def api_follow_status() -> dict:
+    return {"ok": True, **follow_tracker.status_dict(),
+            "control_enabled": bool(_follow_control_enabled), "last_cmd": dict(_follow_last_cmd)}
+
+
+@app.post("/api/follow/control")
+def api_follow_control(req: FollowControlRequest) -> dict:
+    global _follow_control_enabled
+    _follow_control_enabled = bool(req.enabled)
+    if not _follow_control_enabled:
+        _follow_send_rc(0.0, 0.0, force=True)
+    return {"ok": True, "control_enabled": _follow_control_enabled, **follow_tracker.status_dict()}
+
+
+@app.get("/api/follow/package")
+def api_follow_package() -> dict:
+    return {"ok": True, "package": follow_tracker.package(), **follow_tracker.status_dict()}
+
+
 @app.post("/api/rc")
 def api_rc(req: RcSetpoint) -> dict:
+    global _follow_control_enabled
+    # Comando manual do operador (eixo != 0) cancela o controle do follow na hora.
+    if _follow_control_enabled and max(abs(req.yaw), abs(req.pitch), abs(req.roll), abs(req.throttle)) > 0.05:
+        _follow_control_enabled = False
     res = controller.set_rc(req)
     sent = False
     if res.get("accepted"):

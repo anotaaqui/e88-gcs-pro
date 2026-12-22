@@ -319,6 +319,10 @@
                 <option value="top">Top-Down</option>
               </select>
               <button id="btnCamReset">Reset</button>
+              <button id="btnFollowArm" title="Follow (base ligada): clique aqui e depois clique no objeto na câmera para travar">🎯 Travar alvo</button>
+              <label title="Follow: a base manda yaw/velocidade para manter o alvo centrado na distância travada">Controlar <input id="followControl" type="checkbox" /></label>
+              <button id="btnFollowRelease" title="Soltar o alvo do follow">Soltar</button>
+              <span id="followState" style="font-size:11px;color:#8fa5bd">Follow: livre</span>
               <label>Cam <input id="alphaCam" type="range" min="0" max="1" step="0.05" value="0.40" /></label>
               <label>3D <input id="alpha3d" type="range" min="0" max="1" step="0.05" value="0.88" /></label>
               <button class="btn-max" data-target="box3d">Max</button>
@@ -328,6 +332,7 @@
             <img id="povDroneCam" alt="Câmera UDP do Drone" style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover;pointer-events:none;opacity:0.40" />
             <canvas id="povThree" class="fill" style="position:relative;z-index:2"></canvas>
             <div id="povHud" style="position:absolute;left:8px;top:8px;z-index:3;pointer-events:none;background:rgba(8,12,18,.72);color:#7ef0d4;font-size:11px;font-family:ui-monospace,Consolas,monospace;padding:5px 8px;border-radius:6px;border:1px solid rgba(126,240,212,.35)">POV câmera + modelo rastreado: aguardando cena mapeada</div>
+            <div id="followBox" style="position:absolute;z-index:6;pointer-events:none;display:none;border:2px solid #ffa657;border-radius:4px;box-shadow:0 0 8px rgba(255,166,87,.7)"><span id="followBoxLabel" style="position:absolute;top:-18px;left:-2px;background:rgba(8,12,18,.85);color:#ffa657;font-size:11px;padding:1px 6px;border-radius:4px;white-space:nowrap"></span></div>
             <canvas id="axesDial" width="300" height="300" style="position:absolute;right:8px;bottom:8px;z-index:5;pointer-events:none;width:150px;height:150px;background:rgba(8,14,22,.60);border:1px solid rgba(126,240,212,.35);border-radius:10px"></canvas>
           </div>
           <div class="mission-bar">
@@ -1390,6 +1395,67 @@
     };
     $('btnCamReset').onclick = () => { controls3d.target.set(0, 0, 0); cam3d.position.set(0, 6, 12); controls3d.update(); };
     $('alphaCam').oninput = () => { $('povDroneCam').style.opacity = $('alphaCam').value; };
+
+    // Follow (base ligada): "Travar alvo" + clique na câmera -> LK/Kalman/YOLOE na 183; caixa sobreposta na imagem.
+    let followArmed = false, followPollTimer = null;
+    function followGeom() {
+      const img = $('povDroneCam'); const r = img.getBoundingClientRect();
+      const nw = img.naturalWidth || 0, nh = img.naturalHeight || 0;
+      if (!nw || !nh) return { r, scale: 1, ox: 0, oy: 0, nw: r.width, nh: r.height };
+      const s = Math.max(r.width / nw, r.height / nh);
+      return { r, scale: s, ox: (r.width - nw * s) / 2, oy: (r.height - nh * s) / 2, nw, nh };
+    }
+    function followPoint(ev) {
+      const g = followGeom();
+      const x = ((ev.clientX - g.r.left) - g.ox) / g.scale, y = ((ev.clientY - g.r.top) - g.oy) / g.scale;
+      return [Math.round(Math.max(0, Math.min(g.nw, x))), Math.round(Math.max(0, Math.min(g.nh, y)))];
+    }
+    async function followPost(path, body) {
+      try { const r = await fetch(`${apiBase()}${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) }); return r.ok ? await r.json() : null; } catch { return null; }
+    }
+    function followDraw(st) {
+      const box = $('followBox'); if (!box) return;
+      if (!st || !st.active || !st.bbox) { box.style.display = 'none'; return; }
+      const g = followGeom();
+      box.style.display = 'block';
+      box.style.left = (g.ox + st.bbox[0] * g.scale) + 'px';
+      box.style.top = (g.oy + st.bbox[1] * g.scale) + 'px';
+      box.style.width = Math.max(8, (st.bbox[2] - st.bbox[0]) * g.scale) + 'px';
+      box.style.height = Math.max(8, (st.bbox[3] - st.bbox[1]) * g.scale) + 'px';
+      const cor = st.state === 'TRACKING' ? '#3fb68b' : (st.state === 'COAST' ? '#ffa657' : '#f85149');
+      box.style.borderColor = cor;
+      const lbl = $('followBoxLabel'); if (lbl) { lbl.textContent = `${st.class_name || 'alvo'} · ${st.state}`; lbl.style.color = cor; }
+      const sp = $('followState');
+      if (sp) sp.textContent = `Follow: ${st.state} ${st.class_name || ''} coast=${st.coast ?? 0}`;
+    }
+    async function followPoll() {
+      try {
+        const r = await fetch(`${apiBase()}/api/follow/status`);
+        if (!r.ok) return;
+        const st = await r.json();
+        followDraw(st);
+        if (!st.active && followPollTimer) { clearInterval(followPollTimer); followPollTimer = null; const sp = $('followState'); if (sp) sp.textContent = 'Follow: livre'; }
+      } catch {}
+    }
+    function followStartPoll() { if (followPollTimer) clearInterval(followPollTimer); followPoll(); followPollTimer = setInterval(followPoll, 400); }
+    function followSetArmed(on) {
+      followArmed = on;
+      $('btnFollowArm')?.classList.toggle('ok', on);
+      try { controls3d.enabled = !on; } catch {}
+      const sp = $('followState'); if (sp && on) sp.textContent = 'Follow: clique no objeto na câmera...';
+    }
+    $('btnFollowArm').onclick = () => followSetArmed(!followArmed);
+    $('btnFollowRelease').onclick = async () => { followSetArmed(false); await followPost('/api/follow/release', {}); followDraw(null); if (followPollTimer) { clearInterval(followPollTimer); followPollTimer = null; } $('followState').textContent = 'Follow: livre'; };
+    $('followControl').onchange = async (ev) => { await followPost('/api/follow/control', { enabled: !!ev.target.checked }); followPoll(); };
+    $('povThree').addEventListener('click', async (ev) => {
+      if (!followArmed) return;
+      ev.stopPropagation(); ev.preventDefault();
+      const [x, y] = followPoint(ev);
+      followSetArmed(false);
+      const locked = await followPost('/api/follow/lock', { x, y });
+      if (locked && locked.active) { followDraw(locked); followStartPoll(); if (typeof log === 'function') log(`Follow travado: ${locked.class_name} (${locked.state})`); }
+      else if (typeof log === 'function') log('Follow: sem frame da câmera para travar (câmera UDP/RTSP parada?).', 'WARN');
+    }, true);
 
     // Horizon & Grid 2.5D
     const hCtx = $('horizonCanvas').getContext('2d');

@@ -1,4 +1,11 @@
-# E88 GCS Pro v49 (0.9.7)
+# E88 GCS Pro v49 (0.9.8)
+
+## 0.9.8 — Follow com a base ligada (travar e seguir objeto na câmera)
+
+- Botão **🎯 Travar alvo** no painel 3D/câmera: arma o clique; o clique na imagem trava o objeto (detecção YOLOE sob o clique ou caixa por ponto, com conversão correta da imagem `object-fit: cover`).
+- **Tracker na base** (`src/e88_gcs/follow_tracker.py`): pontos Lucas-Kanade dentro da caixa (mediana do deslocamento + escala limitada) fundidos num Kalman 2D (centro+velocidade); na oclusão faz **coast** sem re-semeear no fundo e re-detecta com YOLOE (gate alarga com o coast, máx 1×/s). Caixa sobre a câmera muda de cor por estado (verde TRACKING, laranja COAST, vermelho LOST).
+- **Controlar** (checkbox, desligado por padrão): a base manda RC — yaw proporcional ao erro horizontal (zona morta), pitch frente/trás para manter o tamanho aparente do lock; roll/throttle zerados. Comando manual do operador (qualquer eixo) desliga o controle do follow imediatamente.
+- **Soltar** libera o alvo e zera o RC. Follow autônomo no ESP32-S3 foi descartado: sem técnica embarcada robusta o bastante para alvo em movimento, o follow fica só com a base ligada.
 
 ## 0.9.7 — YOLOE com 41 classes
 
