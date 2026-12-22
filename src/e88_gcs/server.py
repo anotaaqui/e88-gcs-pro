@@ -1603,18 +1603,16 @@ class TakeoffRequest(BaseModel):
 
 @app.post("/api/e88/ligar")
 def api_e88_ligar() -> dict:
-    """Botao unico 'LIGAR DRONE' (igual ao controle): conecta o C3, configura o bridge
-    com a rede salva, aguarda CONECTADO, liga o link E88 (C3 ou UDP), arma/FREE e roda
-    calibrar giro (0x80) -> destravar helice (0x40)."""
-    # 1) serial do C3 (auto)
+    """Botao unico 'LIGAR / PAREAR': com C3 presente e bridge saudavel usa o bridge C3
+    (base fica na rede local); sem C3 usa UDP direto (base no Wi-Fi do drone). Arma/FREE,
+    calibra giro (0x80) -> destrava helice (0x40) e inicia o video RTSP do perfil."""
+    # 1) serial do C3 (auto, com reconexao automatica no c3_serial)
     if not c3_serial.connected:
         try:
             c3_serial.connect("COM6", 115200)
         except Exception:
             pass
-    time.sleep(0.4)
-    # C3 com Write timeout na USB nao recebe comandos (TX do firmware travado):
-    # nao adianta mandar pela ponte; cai para o UDP direto da base.
+    time.sleep(0.3)
     ser_st = c3_serial.status()
     c3_serial_ok = bool(ser_st.get("connected")) and ("timeout" not in str(ser_st.get("last_error") or "").lower())
     if c3_serial.connected and not c3_serial_ok:
@@ -1624,18 +1622,20 @@ def api_e88_ligar() -> dict:
     bridge_ok = False
     if c3_serial_ok and isinstance(saved, dict) and saved.get("ssid"):
         st = _c3_bridge_status or {}
-        if not (st.get("wifi") and st.get("state") == "connected"):
-            c3_serial.send_packet({"type": "bridge_config", "ssid": saved["ssid"], "pass": saved.get("pass", ""),
-                                   "host": saved.get("host", "192.168.1.1"), "port": int(saved.get("port", 7099)),
-                                   "video_port": int(saved.get("video_port", 8888)), "video": False})
-            for _ in range(16):
-                time.sleep(0.5)
-                st = _c3_bridge_status or {}
-                if st.get("wifi") and st.get("state") == "connected":
-                    break
-        bridge_ok = bool((_c3_bridge_status or {}).get("wifi") and (_c3_bridge_status or {}).get("state") == "connected")
-    # 3) link nativo: C3 bridge quando a ponte esta de pe; senao mantem UDP direto
-    # Prioridade: com C3 + S3 ausente e bridge conectado -> C3; sem C3 -> base direta UDP.
+        fresh = (time.time() - float(c3_serial.status().get("last_rx_ts") or 0.0)) < 8.0
+        if not (fresh and st.get("wifi") and st.get("state") == "connected"):
+            sent = c3_serial.send_packet({"type": "bridge_config", "ssid": saved["ssid"], "pass": saved.get("pass", ""),
+                                          "host": saved.get("host", "192.168.1.1"), "port": int(saved.get("port", 7099)),
+                                          "video_port": int(saved.get("video_port", 8888)), "video": False})
+            if sent:
+                for _ in range(16):
+                    time.sleep(0.5)
+                    st = _c3_bridge_status or {}
+                    if st.get("wifi") and st.get("state") == "connected":
+                        break
+        bridge_ok = bool((_c3_bridge_status or {}).get("wifi") and (_c3_bridge_status or {}).get("state") == "connected"
+                         and c3_serial.connected)
+    # 3) link nativo: C3 bridge quando a ponte esta de pe; senao UDP direto da base
     transport = "c3" if bridge_ok else "udp"
     e88_native.configure(enabled=True, transport=transport, allow_flight_commands=True, deadman=True)
     _persist_native_config()
@@ -1643,12 +1643,11 @@ def api_e88_ligar() -> dict:
     controller.set_mode(FlightMode.FREE)
     controller.set_arm(True)
     native = e88_native.start_sequence()
-    # 5) video da camera do drone: no modo base (UDP direto) usa a URL RTSP do perfil
-    # (ex.: E88 Pro rtsp://192.168.1.1:7070/webcam). O VideoSourceManager reconecta sozinho.
+    # 5) video da camera do drone (RTSP do perfil). Reconecta sozinho quando acessivel.
     try:
         spec = E88_NATIVE_PROFILES.get(str(e88_native.status()["config"].get("profile")), {})
         vurl = str(spec.get("video_url") or "")
-        if vurl and transport == "udp":
+        if vurl:
             vst = video_source.status()
             if vst.get("source_url") != vurl:
                 video_source.configure(vurl)
@@ -2999,20 +2998,21 @@ def _maybe_autoconfig_c3_bridge() -> None:
 
 def _auto_pick_transport() -> str:
     """Prioridade automatica de conexao:
-    - sem C3 presente           -> base direta (UDP)
-    - com C3 e S3 desconectado  -> bridge C3 (se houver rede do drone salva)
-    - com C3 e S3 conectado     -> relay de telemetria do S3; comandos pela base (UDP)
+    - sem C3 presente/saudavel -> base direta (UDP)
+    - com C3 e bridge conectado ao drone (S3 ausente) -> bridge C3
+    - com C3 em relay S3 -> comandos pela base (UDP)
     """
     if not c3_serial.connected:
         return "udp"
-    # USB com Write timeout = C3 nao le comandos; usa UDP direto da base.
-    if "timeout" in str((c3_serial.status() or {}).get("last_error") or "").lower():
+    st_ser = c3_serial.status() or {}
+    if "timeout" in str(st_ser.get("last_error") or "").lower():
         return "udp"
     st = _c3_bridge_status or {}
-    if st.get("mode") == "s3_relay" or (st.get("s3_ap") and st.get("mode") == "s3_relay"):
+    if st.get("mode") == "s3_relay":
         return "udp"
     saved = db.get_kv("c3_bridge_config")
-    if isinstance(saved, dict) and saved.get("ssid"):
+    if (isinstance(saved, dict) and saved.get("ssid") and st.get("mode") == "e88_bridge"
+            and st.get("wifi") and st.get("state") == "connected"):
         return "c3"
     return "udp"
 

@@ -1235,8 +1235,9 @@
       if (action === 'start_pair') r = await e88LigarDrone();
       else if (action === 'unlock_props') r = await postApi('/api/unlock', {});
       else if (action === 'subir_motor') {
-        // Igual ao controle fisico: pulso de throttle para cima liga os motores e sobe
-        // (depois calibrar giro 0x80 + destravar 0x40 do LIGAR/PAREAR).
+        // Igual ao controle fisico: se o link estiver desligado, faz o LIGAR/PAREAR
+        // (calibra giro 0x80 + destrava 0x40) e entao o pulso de throttle que liga os motores.
+        if (!e88LinkInfo.enabled) await e88LigarDrone();
         r = await postApi('/api/rc/pulse', { axis: 'throttle', direction: 'up', value: 0.45, duration_ms: 1300 });
       }
       else if (action === 'takeoff') r = await postApi('/api/takeoff', { alt_m: 1.5 });
