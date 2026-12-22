@@ -482,6 +482,38 @@
           </div>
           <button id="btnApplyVisionCfg" class="primary">Aplicar visão / fluxo óptico</button>
           <div id="visionCfgInfo" class="kv" style="margin-top:4px"><div class="k">Visão</div><div class="v">--</div></div>
+
+          <div class="panel-title" style="margin-top:10px">Profundidade &amp; YOLOE (mapa 3D / âncoras com caixa 3D)</div>
+          <div class="grid2" style="margin-top:4px">
+            <label>Fonte de profundidade
+              <select id="depthSource">
+                <option value="off">Desligada</option>
+                <option value="binocular">Binocular (estéreo SGBM)</option>
+                <option value="model">Image-to-depth (ONNX)</option>
+                <option value="orb">ORB (triangulação)</option>
+              </select>
+            </label>
+            <label>Passo da grade (px) <input id="depthStep" type="number" min="4" max="64" step="2" value="14" /></label>
+          </div>
+          <div class="grid2" style="margin-top:4px">
+            <label style="font-size:10px;color:#94a3b8;display:flex;align-items:center;gap:4px">
+              <input id="depthSurfaceOnly" type="checkbox" checked /> Casca externa (surface-only)
+            </label>
+            <label style="font-size:10px;color:#94a3b8;display:flex;align-items:center;gap:4px">
+              <input id="depthDenseMesh" type="checkbox" checked /> Malha densa (faces)
+            </label>
+          </div>
+          <div class="grid2" style="margin-top:4px">
+            <label style="font-size:10px;color:#94a3b8;display:flex;align-items:center;gap:4px">
+              <input id="yoloeEnabled" type="checkbox" /> YOLOE na imagem (âncora + caixa 3D)
+            </label>
+            <label>Confiança YOLOE <input id="yoloeConf" type="number" min="0.05" max="0.95" step="0.05" value="0.35" /></label>
+          </div>
+          <div class="grid2" style="margin-top:4px">
+            <button id="btnApplyDepthCfg" class="primary">Aplicar profundidade / YOLOE</button>
+            <button id="btnDepthProcessNow">Processar frame agora</button>
+          </div>
+          <div id="depthCfgInfo" class="kv" style="margin-top:4px"><div class="k">Depth/YOLOE</div><div class="v">--</div></div>
         </div>
       </div>
     
@@ -855,6 +887,7 @@
     }
     const routeLayer = L.layerGroup().addTo(map);
     const mappedLayer = L.layerGroup().addTo(map);
+    const anchorsLayer = L.layerGroup().addTo(map);  // âncoras Wi-Fi estimadas + visuais/gerais (georreferenciadas)
 
     // Three.js 3D Scene
     const povCanvas = $('povThree');
@@ -879,25 +912,116 @@
     let cloudPointsObj = null;
     let meshSurfaceObj = null;
 
-    // Âncoras no 3D (modelo rastreado): backend já entrega ENU (/api/model3d) — front só desenha.
+    // ===== Âncoras (Wi-Fi estimadas + visuais/gerais) no 3D e no mapa 2D =====
+    // Backend entrega posição ENU, precisão (sigma), rumo/direção e distância em /api/model3d (georref. pela origem fixa).
     let lastModel3d = null;
+    function _anchorColor3d(a) { return a.wifi ? 0x38bdf8 : (a.visual ? 0xf472b6 : 0xf0a500); }
+    function _makeAnchorLabel(text, colorCss) {
+      const c = document.createElement('canvas'); c.width = 440; c.height = 56;
+      const g = c.getContext('2d');
+      g.fillStyle = 'rgba(8,14,22,.80)'; g.strokeStyle = 'rgba(255,255,255,.25)'; g.lineWidth = 2;
+      g.beginPath(); g.roundRect(2, 2, 436, 52, 10); g.fill(); g.stroke();
+      g.font = '700 22px ui-monospace, Consolas, monospace'; g.fillStyle = colorCss || '#e6eef8';
+      g.textBaseline = 'middle'; g.fillText(String(text).slice(0, 34), 12, 28);
+      const tex = new THREE.CanvasTexture(c);
+      const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false, depthWrite: false });
+      const sp = new THREE.Sprite(mat); sp.scale.set(4.6, 0.6, 1); sp.renderOrder = 20;
+      return sp;
+    }
+    function _disposeGroup(g) {
+      while (g.children.length) {
+        const o = g.children.pop();
+        try { o.traverse?.(x => { x.geometry?.dispose?.(); if (x.material) { (Array.isArray(x.material) ? x.material : [x.material]).forEach(m => { m.map?.dispose?.(); m.dispose?.(); }); } }); } catch (_) {}
+      }
+    }
     function applyModel3d(model) {
       if (!model) return;
       lastModel3d = model;
       const anchors = model.anchors_enu || [];
-      while (anchor3dGroup.children.length) {
-        const o = anchor3dGroup.children.pop();
-        o.geometry?.dispose?.(); o.material?.dispose?.();
-      }
+      _disposeGroup(anchor3dGroup);
+      anchorsLayer.clearLayers();
+      const ref = model.ref;
+      const refOk = !!(model.georef_ready && ref && Number.isFinite(ref.lat) && Number.isFinite(ref.lon));
       for (const a of anchors) {
         const enu = a.enu || [0, 0, 0];
-        const geo = new THREE.OctahedronGeometry(a.wifi ? 0.22 : 0.28, 0);
-        const mat = new THREE.MeshBasicMaterial({ color: a.wifi ? 0x38bdf8 : 0xf0a500, transparent: true, opacity: 0.92 });
-        const m = new THREE.Mesh(geo, mat);
-        m.position.set(Number(enu[0]) || 0, (Number(enu[2]) || 0) + 0.25, -(Number(enu[1]) || 0));
-        anchor3dGroup.add(m);
+        const e = Number(enu[0]) || 0, n = Number(enu[1]) || 0, u = Number(enu[2]) || 0;
+        const color = _anchorColor3d(a);
+        // --- 3D: marcador + precisão no piso + linha de direção/rumo da origem + rótulo
+        const mesh = new THREE.Mesh(new THREE.OctahedronGeometry(a.wifi ? 0.24 : 0.30, 0),
+          new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.95 }));
+        mesh.position.set(e, u + 0.30, -n);
+        anchor3dGroup.add(mesh);
+        // --- 3D: caixa da volumetria (bbox 2D do YOLOE <-> depth): tamanho ENU [L, N, U] -> Three (x=L, y=U, z=-N)
+        const szm = Array.isArray(a.size_m) && a.size_m.length === 3 ? a.size_m.map(Number) : null;
+        const hasBox = !!(szm && szm.every(v => Number.isFinite(v) && v > 0));
+        if (hasBox) {
+          const bx = Math.max(0.15, szm[0]), by = Math.max(0.15, szm[1]), bz = Math.max(0.15, szm[2]);
+          try {
+            const boxGeo = new THREE.BoxGeometry(bx, bz, by);
+            const edges = new THREE.LineSegments(new THREE.EdgesGeometry(boxGeo),
+              new THREE.LineBasicMaterial({ color, transparent: true, opacity: 0.95 }));
+            edges.position.set(e, u, -n);
+            anchor3dGroup.add(edges);
+            const fill = new THREE.Mesh(boxGeo,
+              new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.10, depthWrite: false }));
+            fill.position.set(e, u, -n);
+            anchor3dGroup.add(fill);
+          } catch (_) {}
+        }
+        if (a.wifi || a.visual) {
+          const ringR = Math.max(0.25, Math.min(25, Number(a.sigma_m) || 0));
+          try {
+            const ring = new THREE.Mesh(new THREE.RingGeometry(Math.max(0.05, ringR - 0.07), ringR, 28),
+              new THREE.MeshBasicMaterial({ color, side: THREE.DoubleSide, transparent: true, opacity: 0.35, depthWrite: false }));
+            ring.rotation.x = -Math.PI / 2; ring.position.set(e, 0.06, -n);
+            anchor3dGroup.add(ring);
+          } catch (_) {}
+        }
+        try {
+          const lineGeo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, 0.08, 0), new THREE.Vector3(e, u + 0.30, -n)]);
+          anchor3dGroup.add(new THREE.Line(lineGeo, new THREE.LineBasicMaterial({ color, transparent: true, opacity: 0.55 })));
+        } catch (_) {}
+        const name = a.wifi ? (a.ssid || a.bssid || a.id) : a.id;
+        const cls = a.class_name || (a.visual ? (a.id || 'visual') : null);
+        const dimsTxt = hasBox ? ` ${szm[0].toFixed(1)}x${szm[2].toFixed(1)}m` : '';
+        const az = Number.isFinite(a.bearing_from_origin_deg) ? ` ${Math.round(a.bearing_from_origin_deg)}°` : '';
+        const sp = _makeAnchorLabel(`${cls || name}${dimsTxt}`, a.wifi ? '#7dd3fc' : (a.visual ? '#f9a8d4' : '#fcd34d'));
+        sp.position.set(e, u + (hasBox ? Math.max(0.98, szm[2] / 2 + 0.55) : 0.98), -n);
+        anchor3dGroup.add(sp);
+        // --- Mapa 2D (Leaflet): só quando georreferenciado pela origem fixa
+        if (refOk && typeof a.lat === 'number' && typeof a.lon === 'number') {
+          const col2d = a.wifi ? '#38bdf8' : (a.visual ? '#f472b6' : '#f0a500');
+          const sig = Math.max(0.5, Math.min(200, Number(a.sigma_m) || 1));
+          if (a.wifi) L.circle([a.lat, a.lon], { radius: sig, color: col2d, weight: 1, fillColor: col2d, fillOpacity: 0.10 }).addTo(anchorsLayer);
+          if (hasBox) {
+            // Pegada 2D da caixa 3D no mapa (ENU L x N -> retângulo geográfico centrado na âncora).
+            const dLat = (szm[1] / 2) / 111320;
+            const dLon = (szm[0] / 2) / (111320 * Math.max(0.1, Math.cos(a.lat * Math.PI / 180)));
+            L.rectangle([[a.lat - dLat, a.lon - dLon], [a.lat + dLat, a.lon + dLon]],
+              { color: col2d, weight: 1.5, fillColor: col2d, fillOpacity: 0.16 })
+              .bindTooltip(`${cls || name} · ${szm[0].toFixed(1)}×${szm[1].toFixed(1)} m`).addTo(anchorsLayer);
+          }
+          if (Math.hypot(e, n) > 0.2) L.polyline([[ref.lat, ref.lon], [a.lat, a.lon]], { color: col2d, weight: 1.4, dashArray: '5 5', opacity: 0.65 }).addTo(anchorsLayer);
+          const mk = L.circleMarker([a.lat, a.lon], { radius: a.wifi ? 7 : 6, color: col2d, weight: 2, fillColor: col2d, fillOpacity: 0.85 }).addTo(anchorsLayer);
+          const kind = a.wifi ? 'Wi-Fi' : (a.visual ? 'Visual' : (a.type || 'Âncora'));
+          const safeName = String(name).replace(/</g, '&lt;');
+          const lines2d = [
+            `<b>${kind} · ${safeName}</b>`,
+            a.class_name ? `Classe YOLOE: ${a.class_name}${Number.isFinite(a.confidence) ? ' (conf ' + Number(a.confidence).toFixed(2) + ')' : ''}` : '',
+            hasBox ? `Caixa 3D: ${szm[0].toFixed(2)} × ${szm[1].toFixed(2)} × ${szm[2].toFixed(2)} m` : '',
+            a.bbox_2d ? `bbox 2D: [${a.bbox_2d.map(v => Math.round(v)).join(', ')}] px` : '',
+            a.bssid ? `BSSID ${a.bssid}` : '',
+            `E ${e.toFixed(2)} m · N ${n.toFixed(2)} m · U ${u.toFixed(2)} m`,
+            `Rumo da origem ${Number.isFinite(a.bearing_from_origin_deg) ? a.bearing_from_origin_deg.toFixed(1) + '°' : '—'} · dist ${Number.isFinite(a.distance_from_origin_m) ? a.distance_from_origin_m.toFixed(1) + ' m' : '—'}`,
+            Number.isFinite(a.bearing_from_drone_deg) ? `Do drone ${a.bearing_from_drone_deg.toFixed(1)}° · ${a.distance_m ?? '—'} m` : '',
+            a.wifi ? `Precisão ±${sig.toFixed(1)} m · ${a.samples || 0} amostras · ${a.estimated ? 'estimada' : 'manual'} · ${a.source || ''}` : `Tipo ${a.type || ''} · precisão ±${sig.toFixed(2)}`,
+          ].filter(Boolean).join('<br>');
+          mk.bindPopup(lines2d);
+          mk.bindTooltip(`${kind} · ${name}${Number.isFinite(a.bearing_from_origin_deg) ? ' · ' + Math.round(a.bearing_from_origin_deg) + '°' : ''}`);
+        }
       }
       if (model.active_scene) state.activeScene = model.active_scene;
+      state.georefReady = refOk;
       updatePovHud(model);
     }
     function refreshAnchors3d() {
@@ -913,8 +1037,9 @@
       const rec = state.recognition || {};
       const extra = rec.active ? ` · RECONHECENDO ${rec.steps_done || 0}/${rec.steps_total || 0}${rec.scene ? ' → ' + rec.scene : ''}`
         : (rec.scene ? ` · reconhecido: ${rec.scene}` : '');
+      const geo = m.georef_ready ? '' : ` · fixe a localização p/ ver âncoras georreferenciadas (${m.anchors_waiting_georef ?? 0})`;
       el.textContent = (mode === 'pov' ? 'POV câmera + modelo rastreado' : 'Modelo rastreado (use POV + Modelo)')
-        + `: ${scene} · ${m.cloud_total ?? 0} pts · células ${m.cells ?? 0} · âncoras ${m.anchors_total ?? 0} (Wi-Fi ${m.wifi_anchors ?? 0})` + extra;
+        + `: ${scene} · ${m.cloud_total ?? 0} pts · células ${m.cells ?? 0} · âncoras ${m.anchors_total ?? 0} (Wi-Fi ${m.wifi_anchors ?? 0} · visuais ${m.visual_anchors ?? 0})` + geo + extra;
     }
 
     function syncSizes() {
@@ -1618,6 +1743,8 @@
         if (d && d.action === 'recognize' && d.result) { updatePlaceInfo(state.placeSummary, d.result); }
       });
       on('vision_config', cfg => { if ($('visionCfgInfo')) { const v = $('visionCfgInfo').querySelector('.v'); if (v) v.textContent = `${cfg.optical_flow_enabled === false ? 'fluxo OFF (SLAM só sensores)' : 'fluxo ON'} · escala ${cfg.flow_input_percent || 100}% · ${cfg.mapping_slam_mode || ''}`; } });
+      on('depth_config', d => _updateDepthYoloeInfo(d, null));
+      on('yoloe_config', d => _updateDepthYoloeInfo(null, d));
     }
     connectSSE();
     refreshAnchors3d();
@@ -1654,6 +1781,59 @@
       const scale = Math.max(0.1, Math.min(1, (parseFloat($('flowInputScale')?.value || '100') || 100) / 100));
       cmdLog(await postApi('/api/vision/config', { input_scale: scale, optical_flow_enabled: $('flowOpticalOn')?.checked !== false }), 'Visão / fluxo óptico');
     };
+    // ===== Profundidade & YOLOE (mapa 3D / âncoras com caixa 3D) =====
+    let depthCfgLast = null, yoloeCfgLast = null;
+    function _updateDepthYoloeInfo(dcfg, yst) {
+      if (dcfg) depthCfgLast = dcfg;
+      if (yst) yoloeCfgLast = yst;
+      const v = $('depthCfgInfo')?.querySelector('.v'); if (!v) return;
+      const c = (depthCfgLast && depthCfgLast.config) || {};
+      const y = (yoloeCfgLast && yoloeCfgLast.config) || {};
+      const modelTxt = (yoloeCfgLast && yoloeCfgLast.model_present === false) ? ' (modelo ausente)' : '';
+      v.textContent = `depth ${c.source || 'off'} · passo ${c.sample_step_px ?? 14} px · surface-only ${c.surface_only !== false ? 'ON' : 'OFF'}`
+        + ` · malha densa ${c.dense_mesh !== false ? 'ON' : 'OFF'} · YOLOE ${y.enabled ? 'ON' : 'OFF'} conf ${Number(y.confidence ?? 0.35).toFixed(2)}${modelTxt}`;
+    }
+    async function loadDepthYoloeCfg() {
+      try {
+        const [dRes, yRes] = await Promise.all([fetch(`${apiBase()}/api/depth/config`), fetch(`${apiBase()}/api/yoloe/status`)]);
+        const d = dRes.ok ? await dRes.json() : null;
+        const y = yRes.ok ? await yRes.json() : null;
+        if (d && d.config) {
+          if ($('depthSource')) $('depthSource').value = d.config.source || 'off';
+          if ($('depthStep')) $('depthStep').value = String(d.config.sample_step_px ?? 14);
+          if ($('depthSurfaceOnly')) $('depthSurfaceOnly').checked = d.config.surface_only !== false;
+          if ($('depthDenseMesh')) $('depthDenseMesh').checked = d.config.dense_mesh !== false;
+        }
+        if (y && y.config) {
+          if ($('yoloeEnabled')) $('yoloeEnabled').checked = !!y.config.enabled;
+          if ($('yoloeConf')) $('yoloeConf').value = String(y.config.confidence ?? 0.35);
+        }
+        _updateDepthYoloeInfo(d, y);
+      } catch {}
+    }
+    if ($('btnApplyDepthCfg')) $('btnApplyDepthCfg').onclick = async () => {
+      const dPay = {
+        source: $('depthSource')?.value || 'off',
+        sample_step_px: Math.max(4, Math.min(64, parseInt($('depthStep')?.value || '14', 10) || 14)),
+        surface_only: $('depthSurfaceOnly')?.checked !== false,
+        dense_mesh: $('depthDenseMesh')?.checked !== false,
+      };
+      const yPay = {
+        enabled: !!$('yoloeEnabled')?.checked,
+        confidence: Math.max(0.05, Math.min(0.95, parseFloat($('yoloeConf')?.value || '0.35') || 0.35)),
+      };
+      const rd = await postApi('/api/depth/config', dPay);
+      const ry = await postApi('/api/yoloe/config', yPay);
+      cmdLog(rd, 'Profundidade (mapa 3D)');
+      cmdLog(ry, 'YOLOE (âncoras + caixa 3D)');
+      _updateDepthYoloeInfo(rd.ok ? { config: rd.data.config } : null, ry.ok ? ry.data : null);
+    };
+    if ($('btnDepthProcessNow')) $('btnDepthProcessNow').onclick = async () => {
+      const r = await postApi('/api/depth/process', { fix_anchors: true });
+      cmdLog(r, 'Processar frame (depth + YOLOE)');
+      if (r.ok) { refreshAnchors3d(); refreshMapData(); }
+    };
+    loadDepthYoloeCfg();
     if ($('navWifiRef')) $('navWifiRef').onchange = async () => cmdLog(await postApi('/api/nav/config', { wifi_reference: $('navWifiRef').checked }), 'Wi-Fi como referência na navegação');
     if ($('navVisRef')) $('navVisRef').onchange = async () => cmdLog(await postApi('/api/nav/config', { visual_reference: $('navVisRef').checked }), 'Reconhecimento visual (CNN) na navegação');
     if ($('btnMapSweep')) $('btnMapSweep').onclick = async () => {
@@ -2534,9 +2714,13 @@
           if (!anchors.length) {
             listEl.innerHTML = '<div style="color:#64748b">Nenhuma âncora Wi-Fi cadastrada.</div>';
           } else {
-            listEl.innerHTML = anchors.map(a =>
-              `<div class="wp-item"><span><b>${a.ssid || a.bssid}</b> · ${a.lat.toFixed(5)}, ${a.lon.toFixed(5)} (n=${a.path_loss_exp})</span><button data-wbssid="${a.bssid}">x</button></div>`
-            ).join('');
+            listEl.innerHTML = anchors.map(a => {
+              const enu = Array.isArray(a.enu) ? `E ${a.enu[0].toFixed(1)} N ${a.enu[1].toFixed(1)} m` : '';
+              const az = Number.isFinite(a.bearing_from_origin_deg) ? ` · rumo ${a.bearing_from_origin_deg.toFixed(0)}°` : '';
+              const sig = Number.isFinite(a.sigma_m) ? ` · ±${Number(a.sigma_m).toFixed(1)}m` : '';
+              const est = a.estimated ? ' · est.' : '';
+              return `<div class="wp-item"><span><b>${a.ssid || a.bssid}</b> · ${enu || (a.lat.toFixed(5) + ', ' + a.lon.toFixed(5))}${az}${sig}${est}</span><button data-wbssid="${a.bssid}">x</button></div>`;
+            }).join('');
             listEl.querySelectorAll('button[data-wbssid]').forEach(btn => {
               btn.onclick = async () => {
                 if (!confirm(`Remover a âncora Wi-Fi ${btn.dataset.wbssid}?`)) return;

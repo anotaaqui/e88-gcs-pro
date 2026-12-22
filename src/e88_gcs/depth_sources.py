@@ -1,0 +1,575 @@
+"""Fontes de profundidade da câmera para nuvem/faces do mapeamento (E88 GCS Pro).
+
+Modos reais (sem dados sintéticos):
+  - orb       : detecção de pontos-chave ORB + triangulação entre frames usando a pose do EKF/SLAM.
+  - binocular : par estéreo (lado a lado esq|dir) com StereoSGBM e baseline conhecida -> depth = fx*b/disparidade.
+  - model     : modelo leve image-to-depth (Depth-Anything-V2-Small ONNX quantizado) via ONNX Runtime,
+                com escala métrica calibrada pela geometria do piso (altitude da câmera + pitch/FOV).
+
+Saída comum: lista de pontos 3D em ENU (x=leste, y=norte, z=cima) com cor RGB da imagem, prontos p/ o SLAM.
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import threading
+import time
+import urllib.request
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+DEFAULTS: dict = {
+    "source": "off",                       # off | orb | binocular | model
+    "fov_deg": 70.0,                       # FOV horizontal (graus) da câmera usada na nuvem
+    "min_depth_m": 0.4,
+    "max_depth_m": 25.0,
+    "orb_features": 800,
+    "orb_min_baseline_m": 0.06,
+    "binocular_baseline_m": 0.06,
+    "binocular_layout": "sbs",             # sbs = lado a lado (esquerda|direita)
+    "binocular_num_disparities": 64,
+    "model_input_size": 280,
+    "sample_step_px": 14,
+    "model_scale": 0.0,                    # 0 = calibra escala pela geometria do piso
+    "surface_only": True,                  # casca externa: exclui pontos internos/duplicados (padrão leve)
+    "surface_voxel_m": 0.15,
+    "dense_mesh": True,                    # malha triangulada da grade de profundidade (faces texturizadas)
+    "model_url": "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model_quantized.onnx",
+}
+_MODEL_FILENAME = "depth_anything_v2_small_quantized.onnx"
+
+
+def default_model_path() -> Path:
+    env = os.environ.get("E88_DEPTH_MODEL", "").strip()
+    if env:
+        return Path(env)
+    return Path(__file__).resolve().parents[2] / "models" / _MODEL_FILENAME
+
+
+def intrinsics(w: int, h: int, fov_deg: float) -> dict:
+    f = max(0.1, (w / 2.0) / math.tan(math.radians(max(10.0, min(150.0, fov_deg))) / 2.0))
+    return {"fx": f, "fy": f, "cx": w / 2.0, "cy": h / 2.0, "w": w, "h": h}
+
+
+def camera_pose(pose: dict, w: int, h: int, fov_deg: float) -> dict:
+    """Pose da câmera no mundo ENU (x=L, y=N, z=U): centro C, Rcw (mundo->câmera) e K."""
+    yaw = math.radians(float(pose.get("yaw_deg", 0.0) or 0.0))
+    pitch = math.radians(float(pose.get("pitch_deg", 0.0) or 0.0))
+    roll = math.radians(float(pose.get("roll_deg", 0.0) or 0.0))
+    f = np.array([math.sin(yaw), math.cos(yaw), 0.0])       # frente (0°=N, 90°=L)
+    up0 = np.array([0.0, 0.0, 1.0])
+    cp, sp = math.cos(pitch), math.sin(pitch)
+    fwd = f * cp + up0 * sp                                # frente com pitch (pitch>0 = olhando p/ cima)
+    down = f * sp - up0 * cp                               # eixo "para baixo" da imagem (perpendicular, p/ baixo)
+    right = np.array([math.cos(yaw), -math.sin(yaw), 0.0])
+    cr, sr = math.cos(roll), math.sin(roll)
+    right_r = right * cr + down * sr
+    down_r = down * cr - right * sr
+    Rcw = np.stack([right_r, down_r, fwd], axis=0)         # linhas: eixos da câmera no mundo
+    C = np.array([float(pose.get("east_m", 0.0) or 0.0),
+                  float(pose.get("north_m", 0.0) or 0.0),
+                  float(pose.get("alt_m", 0.0) or 0.0)], dtype=np.float64)
+    K = intrinsics(w, h, fov_deg)
+    return {"C": C, "Rcw": Rcw, "K": K}
+
+
+def _ray_cam(u: float, v: float, K: dict) -> np.ndarray:
+    return np.array([(u - K["cx"]) / K["fx"], (v - K["cy"]) / K["fy"], 1.0])
+
+
+def _triangulate(cam1: dict, u1: float, v1: float, cam2: dict, u2: float, v2: float) -> tuple[np.ndarray | None, float, float]:
+    """Triangula o ponto 3D por interseção de raios (pose conhecida). Retorna (P_mundo, depth1, reproj_err_px)."""
+    C1, R1, K = cam1["C"], cam1["Rcw"], cam1["K"]
+    C2, R2 = cam2["C"], cam2["Rcw"]
+    d1 = R1.T @ _ray_cam(u1, v1, K)
+    d2 = R2.T @ _ray_cam(u2, v2, K)
+    w = C2 - C1
+    a11 = float(d1 @ d1)
+    a12 = float(-(d1 @ d2))
+    a22 = float(d2 @ d2)
+    b1 = float(d1 @ w)
+    b2 = float(-(d2 @ w))
+    det = a11 * a22 - a12 * a12
+    if abs(det) < 1e-10:
+        return None, 0.0, 1e9
+    s1 = (a22 * b1 - a12 * b2) / det
+    s2 = (a11 * b2 - a12 * b1) / det
+    if s1 <= 0.05 or s2 <= 0.05:
+        return None, 0.0, 1e9
+    P = 0.5 * ((C1 + s1 * d1) + (C2 + s2 * d2))
+    # profundidade no eixo ótico da câmera 1 + reprojeção
+    xc = R1 @ (P - C1)
+    if xc[2] <= 0.05:
+        return None, 0.0, 1e9
+    pr1 = (K["fx"] * xc[0] / xc[2] + K["cx"], K["fy"] * xc[1] / xc[2] + K["cy"])
+    xc2 = R2 @ (P - C2)
+    if xc2[2] <= 0.05:
+        return None, 0.0, 1e9
+    pr2 = (K["fx"] * xc2[0] / xc2[2] + K["cx"], K["fy"] * xc2[1] / xc2[2] + K["cy"])
+    err = math.hypot(pr1[0] - u1, pr1[1] - v1) + math.hypot(pr2[0] - u2, pr2[1] - v2)
+    return P, float(xc[2]), float(err)
+
+
+class DepthPipeline:
+    def __init__(self, model_path: Path | None = None) -> None:
+        self.model_path = Path(model_path) if model_path else default_model_path()
+        self.config: dict = dict(DEFAULTS)
+        self._lock = threading.RLock()
+        self._orb = None
+        self._bf = None
+        self._prev = None            # frame anterior p/ ORB: dict(gray, kps, desc, cam, pose)
+        self._model_sess = None
+        self._model_input = None
+        self._model_output = None
+        self._model_size = None
+        self.last_result: dict | None = None
+        self.last_error: str | None = None
+
+    # ---------- configuração / status ----------
+    def configure(self, patch: dict | None) -> dict:
+        patch = patch or {}
+        with self._lock:
+            c = dict(self.config)
+            if "source" in patch and str(patch["source"]).lower() in ("off", "orb", "binocular", "model"):
+                c["source"] = str(patch["source"]).lower()
+            if "fov_deg" in patch and patch["fov_deg"] is not None:
+                c["fov_deg"] = round(max(20.0, min(140.0, float(patch["fov_deg"]))), 1)
+            if "min_depth_m" in patch and patch["min_depth_m"] is not None:
+                c["min_depth_m"] = round(max(0.1, min(10.0, float(patch["min_depth_m"]))), 2)
+            if "max_depth_m" in patch and patch["max_depth_m"] is not None:
+                c["max_depth_m"] = round(max(1.0, min(80.0, float(patch["max_depth_m"]))), 1)
+            if "orb_features" in patch and patch["orb_features"] is not None:
+                c["orb_features"] = int(max(100, min(3000, int(patch["orb_features"]))))
+            if "orb_min_baseline_m" in patch and patch["orb_min_baseline_m"] is not None:
+                c["orb_min_baseline_m"] = round(max(0.01, min(5.0, float(patch["orb_min_baseline_m"]))), 3)
+            if "binocular_baseline_m" in patch and patch["binocular_baseline_m"] is not None:
+                c["binocular_baseline_m"] = round(max(0.005, min(2.0, float(patch["binocular_baseline_m"]))), 3)
+            if "binocular_layout" in patch and str(patch["binocular_layout"]).lower() in ("sbs", "tb"):
+                c["binocular_layout"] = str(patch["binocular_layout"]).lower()
+            if "binocular_num_disparities" in patch and patch["binocular_num_disparities"] is not None:
+                nd = int(patch["binocular_num_disparities"])
+                c["binocular_num_disparities"] = int(max(16, min(256, (nd // 16) * 16)))
+            if "model_input_size" in patch and patch["model_input_size"] is not None:
+                sz = int(patch["model_input_size"])
+                c["model_input_size"] = int(max(126, min(518, ((sz // 14) * 14))))
+            if "sample_step_px" in patch and patch["sample_step_px"] is not None:
+                c["sample_step_px"] = int(max(4, min(64, int(patch["sample_step_px"]))))
+            if "model_scale" in patch and patch["model_scale"] is not None:
+                c["model_scale"] = max(0.0, min(1000.0, float(patch["model_scale"])))
+            if "surface_only" in patch and patch["surface_only"] is not None:
+                c["surface_only"] = bool(patch["surface_only"])
+            if "surface_voxel_m" in patch and patch["surface_voxel_m"] is not None:
+                c["surface_voxel_m"] = round(max(0.03, min(1.0, float(patch["surface_voxel_m"]))), 2)
+            if "dense_mesh" in patch and patch["dense_mesh"] is not None:
+                c["dense_mesh"] = bool(patch["dense_mesh"])
+            if c["max_depth_m"] <= c["min_depth_m"] + 0.5:
+                c["max_depth_m"] = c["min_depth_m"] + 1.0
+            changed_source = c["source"] != self.config.get("source")
+            self.config = c
+            if changed_source:
+                self._prev = None
+            return dict(self.config)
+
+    def model_present(self) -> bool:
+        return self.model_path.is_file() and self.model_path.stat().st_size > 1_000_000
+
+    def download_model(self, url: str | None = None, timeout: int = 180) -> bool:
+        url = url or self.config.get("model_url")
+        try:
+            self.model_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.model_path.with_name(self.model_path.name + ".part")
+            req = urllib.request.Request(url, headers={"User-Agent": "E88GCS/0.6"})
+            with urllib.request.urlopen(req, timeout=timeout) as r, open(tmp, "wb") as f:
+                while True:
+                    chunk = r.read(1 << 20)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+            tmp.replace(self.model_path)
+            return self.model_present()
+        except Exception as exc:
+            self.last_error = f"download modelo: {type(exc).__name__}: {exc}"
+            return False
+
+    def status(self) -> dict:
+        with self._lock:
+            return {
+                "config": dict(self.config),
+                "model_path": str(self.model_path),
+                "model_present": self.model_present(),
+                "last_result": self.last_result,
+                "last_error": self.last_error,
+            }
+
+    # ---------- processamento ----------
+    def process_frame(self, image_bgr: np.ndarray, pose: dict) -> dict:
+        t0 = time.perf_counter()
+        with self._lock:
+            src = self.config.get("source", "off")
+            if src == "off" or image_bgr is None or image_bgr.size == 0:
+                return {"source": src, "points": [], "count": 0, "ms": 0.0, "reason": "off_or_empty"}
+            try:
+                if src == "orb":
+                    res = self._process_orb(image_bgr, pose)
+                elif src == "binocular":
+                    res = self._process_binocular(image_bgr, pose)
+                elif src == "model":
+                    res = self._process_model(image_bgr, pose)
+                else:
+                    res = {"points": [], "reason": "unknown_source"}
+            except Exception as exc:
+                self.last_error = f"{type(exc).__name__}: {exc}"
+                res = {"points": [], "reason": f"error: {self.last_error}"}
+            res["source"] = src
+            res["count"] = len(res.get("points") or [])
+            res["ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
+            res["ts"] = time.time()
+            self.last_result = {k: v for k, v in res.items() if k != "points"}
+            self.last_result["count"] = res["count"]
+            if res.get("reason") != "error":
+                pass
+            return res
+
+    def _filter_world(self, P: np.ndarray, color: tuple[int, int, int], u: float = -1, v: float = -1,
+                      max_abs: float = 80.0) -> dict | None:
+        if not np.all(np.isfinite(P)):
+            return None
+        if abs(P[0]) > max_abs or abs(P[1]) > max_abs or P[2] < -1.5 or P[2] > 60.0:
+            return None
+        return {"x": round(float(P[0]), 3), "y": round(float(P[1]), 3), "z": round(float(P[2]), 3),
+                "r": int(color[2]), "g": int(color[1]), "b": int(color[0]),
+                "u": int(round(u)), "v": int(round(v))}
+
+    def _process_orb(self, img: np.ndarray, pose: dict) -> dict:
+        h, w = img.shape[:2]
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        if self._orb is None:
+            self._orb = cv2.ORB_create(nfeatures=int(self.config["orb_features"]))
+            self._bf = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True)
+        kps, desc = self._orb.detectAndCompute(gray, None)
+        cam = camera_pose(pose, w, h, float(self.config["fov_deg"]))
+        if desc is None or len(kps) < 16:
+            return {"points": [], "reason": "poucos pontos-chave ORB"}
+        if self._prev is None:
+            self._prev = {"gray": gray, "kps": kps, "desc": desc, "cam": cam, "pose": dict(pose)}
+            return {"points": [], "reason": "primeiro_frame_referencia"}
+        prev = self._prev
+        baseline = float(np.linalg.norm(cam["C"] - prev["cam"]["C"]))
+        if baseline < float(self.config["orb_min_baseline_m"]):
+            # sem translação suficiente: mantém a referência (não triangula)
+            return {"points": [], "reason": f"baseline_insuficiente ({baseline:.3f} m)"}
+        matches = self._bf.match(prev["desc"], desc)
+        good = [m for m in matches if m.distance < 64]
+        if len(good) < 12:
+            self._prev = {"gray": gray, "kps": kps, "desc": desc, "cam": cam, "pose": dict(pose)}
+            return {"points": [], "reason": "poucos matches ORB"}
+        min_d, max_d = float(self.config["min_depth_m"]), float(self.config["max_depth_m"])
+        pts: list[dict] = []
+        step = max(1, len(good) // 900)
+        for m in good[::step]:
+            k1 = prev["kps"][m.queryIdx].pt
+            k2 = kps[m.trainIdx].pt
+            P, depth1, err = _triangulate(prev["cam"], k1[0], k1[1], cam, k2[0], k2[1])
+            if P is None or err > 3.0 or depth1 < min_d or depth1 > max_d:
+                continue
+            u, v = int(round(k2[0])), int(round(k2[1]))
+            u = max(0, min(w - 1, u)); v = max(0, min(h - 1, v))
+            b, g, r = img[v, u]
+            item = self._filter_world(P, (int(r), int(g), int(b)))
+            if item is not None:
+                pts.append(item)
+        # rotaciona referência (keyframe mais recente)
+        self._prev = {"gray": gray, "kps": kps, "desc": desc, "cam": cam, "pose": dict(pose)}
+        return {"points": pts, "reason": None if pts else "sem_triangulacao_valida", "baseline_m": round(baseline, 3),
+                "matches": len(good)}
+
+    def _process_binocular(self, img: np.ndarray, pose: dict) -> dict:
+        h, w = img.shape[:2]
+        if self.config.get("binocular_layout", "sbs") == "tb":
+            half = h // 2
+            left, right = img[:half], img[half:2 * half]
+        else:
+            half = w // 2
+            left, right = img[:, :half], img[:, half:2 * half]
+        if left.shape[:2] != right.shape[:2] or left.size == 0:
+            return {"points": [], "reason": "frame_estereo_invalido"}
+        lh, lw = left.shape[:2]
+        gl = cv2.cvtColor(left, cv2.COLOR_BGR2GRAY)
+        gr = cv2.cvtColor(right, cv2.COLOR_BGR2GRAY)
+        nd = int(self.config["binocular_num_disparities"])
+        nd = max(16, min(256, nd, (lw // 2 // 16) * 16 or 16))
+        block = 5
+        sgbm = cv2.StereoSGBM_create(minDisparity=0, numDisparities=nd, blockSize=block,
+                                     P1=8 * block * block, P2=32 * block * block, uniquenessRatio=10,
+                                     speckleWindowSize=80, speckleRange=2, disp12MaxDiff=1)
+        disp = sgbm.compute(gl, gr).astype(np.float32) / 16.0
+        K = intrinsics(lw, lh, float(self.config["fov_deg"]))
+        fx = K["fx"]
+        baseline = float(self.config["binocular_baseline_m"])
+        cam = camera_pose(pose, lw, lh, float(self.config["fov_deg"]))
+        right_axis = np.array([math.cos(math.radians(float(pose.get("yaw_deg", 0.0) or 0.0))),
+                               -math.sin(math.radians(float(pose.get("yaw_deg", 0.0) or 0.0))), 0.0])
+        C_left = cam["C"] - right_axis * (baseline / 2.0)   # câmera esquerda do par
+        Rcw = cam["Rcw"]
+        min_d, max_d = float(self.config["min_depth_m"]), float(self.config["max_depth_m"])
+        step = int(self.config["sample_step_px"])
+        pts: list[dict] = []
+        for v in range(step // 2, lh, step):
+            for u in range(step // 2, lw, step):
+                d = float(disp[v, u])
+                if d <= 0.5:
+                    continue
+                z = fx * baseline / d
+                if z < min_d or z > max_d:
+                    continue
+                xc = np.array([(u - K["cx"]) * z / fx, (v - K["cy"]) * z / fx, z])
+                P = C_left + Rcw.T @ xc
+                b, g, r = left[v, u]
+                item = self._filter_world(P, (int(r), int(g), int(b)), u, v)
+                if item is not None:
+                    pts.append(item)
+                if len(pts) >= 25000:
+                    break
+            if len(pts) >= 25000:
+                break
+        return {"points": pts, "reason": None if pts else "sem_disparidade_valida",
+                "baseline_m": baseline, "num_disparities": nd}
+
+    # ---------- modelo image-to-depth ----------
+    def _ensure_model(self) -> bool:
+        if self._model_sess is not None:
+            return True
+        if not self.model_present():
+            if not self.download_model():
+                return False
+        import onnxruntime as ort
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = int(os.environ.get("E88_PLACE_THREADS", "2") or 2)
+        opts.inter_op_num_threads = 1
+        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        self._model_sess = ort.InferenceSession(str(self.model_path), sess_options=opts, providers=["CPUExecutionProvider"])
+        self._model_input = self._model_sess.get_inputs()[0].name
+        self._model_output = self._model_sess.get_outputs()[0].name
+        return True
+
+    def _process_model(self, img: np.ndarray, pose: dict) -> dict:
+        if not self._ensure_model():
+            return {"points": [], "reason": f"modelo_indisponivel: {self.last_error}"}
+        h, w = img.shape[:2]
+        sz = int(self.config["model_input_size"])
+        # pré-processamento Depth-Anything V2: RGB, resize (sz, sz), normalize ImageNet, NCHW
+        rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+        inp_img = cv2.resize(rgb, (sz, sz), interpolation=cv2.INTER_LINEAR).astype(np.float32) / 255.0
+        mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+        std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+        x = np.transpose((inp_img - mean) / std, (2, 0, 1))[None, ...].astype(np.float32)
+        out = self._model_sess.run([self._model_output], {self._model_input: x})[0]
+        disp_map = np.squeeze(out).astype(np.float32)
+        if disp_map.ndim != 2 or disp_map.size < 16:
+            return {"points": [], "reason": "saida_modelo_invalida"}
+        disp_map = cv2.resize(disp_map, (w, h), interpolation=cv2.INTER_LINEAR)
+        # Disparidade/inverse-depth: maior = mais perto. Escala métrica:
+        # (a) configurada (model_scale>0) -> depth = scale / disp ; (b) calibrada pelo piso (altitude da câmera).
+        cam = camera_pose(pose, w, h, float(self.config["fov_deg"]))
+        scale = float(self.config.get("model_scale", 0.0) or 0.0)
+        calib = "config"
+        if scale <= 0.0:
+            calib = "piso"
+            C = cam["C"]
+            K = cam["K"]
+            # pixel inferior central: raio encontra o piso z=0 -> profundidade z_cam de referência
+            u_g, v_g = int(w * 0.5), int(h * 0.98)
+            ray_cam = _ray_cam(u_g, v_g, K)
+            ray_world = cam["Rcw"].T @ ray_cam
+            if C[2] <= 0.15 or ray_world[2] >= -1e-3:
+                return {"points": [], "reason": "escala_indisponivel_sem_altitude_ou_piso"}
+            z_ref = -C[2] / ray_world[2]
+            d_ref = float(disp_map[v_g, u_g])
+            if d_ref <= 1e-6:
+                return {"points": [], "reason": "disparidade_referencia_invalida"}
+            scale = z_ref * d_ref
+        if not np.isfinite(scale) or scale <= 0:
+            return {"points": [], "reason": "escala_invalida"}
+        min_d, max_d = float(self.config["min_depth_m"]), float(self.config["max_depth_m"])
+        step = int(self.config["sample_step_px"])
+        K = cam["K"]; Rcw = cam["Rcw"]; C = cam["C"]
+        pts: list[dict] = []
+        for v in range(step // 2, h, step):
+            for u in range(step // 2, w, step):
+                dv = float(disp_map[v, u])
+                if dv <= 1e-6:
+                    continue
+                z = scale / dv
+                if z < min_d or z > max_d:
+                    continue
+                xc = np.array([(u - K["cx"]) * z / K["fx"], (v - K["cy"]) * z / K["fy"], z])
+                P = C + Rcw.T @ xc
+                b, g, r = img[v, u]
+                item = self._filter_world(P, (int(r), int(g), int(b)), u, v)
+                if item is not None:
+                    pts.append(item)
+        return {"points": pts, "reason": None if pts else "sem_pontos_validos", "model_scale": round(scale, 4),
+                "calibration": calib}
+
+
+def prune_interior_points(points: list[dict], voxel_m: float = 0.15) -> list[dict]:
+    """Casca externa (surface-only): deduplica por voxel e remove pontos cercados pelos 6 vizinhos.
+
+    Descarta pontos internos/duplicados do volume (o miolo não aparece na câmera), deixando a nuvem
+    mais leve. Em superfícies planas (solo/parede) os vizinhos verticais não existem, então o
+    ponto é preservado; o que sai é o interior de volumes fechados/espessos.
+    """
+    if not points:
+        return []
+    vox = max(0.02, float(voxel_m or 0.15))
+    occ: dict[tuple[int, int, int], dict] = {}
+    for p in points:
+        try:
+            k = (math.floor(float(p["x"]) / vox), math.floor(float(p["y"]) / vox), math.floor(float(p["z"]) / vox))
+        except Exception:
+            continue
+        if k not in occ:
+            occ[k] = p
+    if len(occ) < 8:
+        return list(occ.values())
+    dirs = ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1))
+    out: list[dict] = []
+    for k, p in occ.items():
+        if all((k[0] + dx, k[1] + dy, k[2] + dz) in occ for dx, dy, dz in dirs):
+            continue
+        out.append(p)
+    return out
+
+
+class DenseSurfaceBuilder:
+    """Malha triangulada a partir da grade de profundidade (u,v) acumulada entre frames.
+
+    Gera triângulos só entre células vizinhas com continuidade de profundidade (corte em
+    descontinuidades), preservando solo, relevo e obstáculos — não é height-map. Cada vértice
+    guarda a cor RGB da imagem (textura por vértice); a deduplicação por voxel mantém a casca
+    externa leve. `rev` incrementa quando novas faces entram (o frontend recarrega a malha).
+    """
+
+    def __init__(self, voxel_m: float = 0.10, max_vertices: int = 60_000,
+                 max_faces: int = 80_000, max_edge_m: float = 1.2) -> None:
+        self.voxel_m = max(0.02, float(voxel_m or 0.10))
+        self.max_vertices = max(1000, int(max_vertices))
+        self.max_faces = max(1000, int(max_faces))
+        self.default_max_edge_m = max(0.1, float(max_edge_m or 1.2))
+        self._lock = threading.RLock()
+        self._vertices: list[list[float]] = []
+        self._colors: list[list[int]] = []
+        self._faces: list[list[int]] = []
+        self._vindex: dict[tuple[int, int, int], int] = {}
+        self._fkeys: set[tuple[int, int, int]] = set()
+        self.rev = 0
+
+    def clear(self) -> None:
+        with self._lock:
+            self._vertices.clear(); self._colors.clear(); self._faces.clear()
+            self._vindex.clear(); self._fkeys.clear()
+            self.rev += 1
+
+    def has_faces(self) -> bool:
+        with self._lock:
+            return bool(self._faces)
+
+    def counts(self) -> dict:
+        with self._lock:
+            return {"vertices": len(self._vertices), "faces": len(self._faces), "rev": self.rev}
+
+    def _vid(self, p: dict) -> int:
+        x, y, z = float(p["x"]), float(p["y"]), float(p["z"])
+        k = (int(round(x / self.voxel_m)), int(round(y / self.voxel_m)), int(round(z / self.voxel_m)))
+        idx = self._vindex.get(k)
+        if idx is not None:
+            return idx
+        if len(self._vertices) >= self.max_vertices:
+            return -1
+        idx = len(self._vertices)
+        self._vindex[k] = idx
+        self._vertices.append([round(x, 3), round(y, 3), round(z, 3)])
+        self._colors.append([int(p.get("r", 128)), int(p.get("g", 128)), int(p.get("b", 128))])
+        return idx
+
+    def add_frame(self, points: list[dict], step_px: int = 14, max_edge_m: float | None = None) -> dict:
+        """Acrescenta a malha da grade (u,v) de UM frame. Retorna {'faces_added','faces_total','rev'}."""
+        step = max(2, int(step_px or 14))
+        max_edge = max(0.1, float(max_edge_m if max_edge_m is not None else self.default_max_edge_m))
+        if not points or len(points) < 6:
+            return {"faces_added": 0, "faces_total": len(self._faces), "rev": self.rev}
+        cells: dict[tuple[int, int], dict] = {}
+        for p in points:
+            try:
+                u, v = int(p.get("u", -1)), int(p.get("v", -1))
+            except Exception:
+                continue
+            if u < 0 or v < 0:
+                continue
+            cells.setdefault((u // step, v // step), p)
+        if len(cells) < 4:
+            return {"faces_added": 0, "faces_total": len(self._faces), "rev": self.rev}
+
+        def _close(a: dict, b: dict) -> bool:
+            try:
+                return math.dist((a["x"], a["y"], a["z"]), (b["x"], b["y"], b["z"])) <= max_edge
+            except Exception:
+                return False
+
+        added = 0
+        with self._lock:
+            if len(self._faces) >= self.max_faces:
+                return {"faces_added": 0, "faces_total": len(self._faces), "rev": self.rev}
+            for (gx, gy), p0 in cells.items():
+                p1 = cells.get((gx + 1, gy)); p2 = cells.get((gx + 1, gy + 1)); p3 = cells.get((gx, gy + 1))
+                if p1 is None or p2 is None or p3 is None:
+                    continue
+                # corte de descontinuidade: só liga pixels vizinhos contínuos (objeto x fundo)
+                if not (_close(p0, p1) and _close(p1, p2) and _close(p2, p3) and _close(p3, p0)):
+                    continue
+                a, b, c, d = self._vid(p0), self._vid(p1), self._vid(p2), self._vid(p3)
+                if min(a, b, c, d) < 0:
+                    continue
+                for tri in ((a, b, c), (a, c, d)):
+                    key = tuple(sorted(tri))
+                    if key in self._fkeys:
+                        continue
+                    self._fkeys.add(key)
+                    self._faces.append(list(tri))
+                    added += 1
+                    if len(self._faces) >= self.max_faces:
+                        break
+                if len(self._faces) >= self.max_faces:
+                    break
+            if added:
+                self.rev += 1
+            return {"faces_added": added, "faces_total": len(self._faces), "rev": self.rev}
+
+    def mesh(self, max_faces: int = 12_000) -> dict:
+        """Malha pronta p/ o frontend (três índices por triângulo + cor por vértice)."""
+        with self._lock:
+            lim = max(100, min(self.max_faces, int(max_faces or 12_000)))
+            faces = self._faces[:lim]
+            if not faces:
+                return {"vertices": [], "colors": [], "faces": [], "face_count": 0, "rev": self.rev, "source": "dense_depth"}
+            # só os vértices usados pelas faces retornadas
+            remap: dict[int, int] = {}
+            verts: list[list[float]] = []
+            cols: list[list[int]] = []
+            out_faces: list[list[int]] = []
+            for f in faces:
+                nf = []
+                for idx in f:
+                    ni = remap.get(idx)
+                    if ni is None:
+                        ni = len(verts)
+                        remap[idx] = ni
+                        verts.append(self._vertices[idx])
+                        cols.append(self._colors[idx])
+                    nf.append(ni)
+                out_faces.append(nf)
+            return {"vertices": verts, "colors": cols, "faces": out_faces,
+                    "face_count": len(out_faces), "rev": self.rev, "source": "dense_depth"}

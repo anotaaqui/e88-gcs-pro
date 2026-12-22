@@ -4,9 +4,13 @@ import asyncio
 import base64
 import hashlib
 import json
+import math
 import os
 import time
 from pathlib import Path
+
+import cv2
+import numpy as np
 from pydantic import BaseModel, Field
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, StreamingResponse
@@ -33,6 +37,8 @@ from .db import GcsDatabase
 from .video_source import VideoSourceManager
 from .wifi_soop import FingerprintEntry, WifiAnchor, WifiBeacon, WifiSoopManager
 from .place_recognition import PlaceGallery
+from .depth_sources import DenseSurfaceBuilder, DepthPipeline, prune_interior_points
+from .yoloe_anchors import YoloeAnchorFinder
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 WEB_HTML = BASE_DIR / "web" / "e88_gcs_pro.html"
@@ -58,6 +64,17 @@ db = GcsDatabase(DATA_DIR / "e88_gcs.db")
 wifi_soop = WifiSoopManager(storage_path=DATA_DIR / "wifi_anchors.json")
 # Reconhecimento de localidade por CNN leve: galeria persistida de embeddings (cosseno, nunca imagem raw).
 place_gallery = PlaceGallery(DATA_DIR / "place_gallery")
+# Profundidade da câmera (ORB / binocular / image-to-depth ONNX) -> nuvem/faces do mapa 3D.
+depth_pipeline = DepthPipeline()
+# Malha densa triangulada da grade de profundidade (faces texturizadas) acumulada no mapeamento.
+dense_surface = DenseSurfaceBuilder()
+
+
+def _current_mesh_rev() -> int:
+    return dense_surface.rev if dense_surface.has_faces() else controller.slam._mesh_rev
+# YOLOE-26n-seg na imagem -> âncoras visuais com volumetria (bbox 2D <-> caixa 3D).
+yoloe_finder = YoloeAnchorFinder()
+_last_depth_frame_ts: float = 0.0
 topology = TopologyBridgeManager()
 
 def _on_c3_serial_packet(pkt: dict[str, Any]) -> None:
@@ -106,6 +123,16 @@ if isinstance(_saved_vision, dict):
         )
     except Exception:
         pass
+try:
+    _saved_depth = db.get_kv("depth_config")
+    if isinstance(_saved_depth, dict) and _saved_depth:
+        depth_pipeline.configure(_saved_depth)
+    _saved_yoloe = db.get_kv("yoloe_config")
+    if isinstance(_saved_yoloe, dict) and _saved_yoloe:
+        yoloe_finder.configure(_saved_yoloe)
+    yoloe_finder.configure({"fov_deg": depth_pipeline.config.get("fov_deg", 70.0)})
+except Exception:
+    pass
 _saved_fps = db.get_kv("soop_fingerprints")
 if isinstance(_saved_fps, list) and _saved_fps and not wifi_soop.fingerprints:
     try:
@@ -240,41 +267,96 @@ def _snapshot_status() -> dict:
         "last_solution_enu": wifi_soop.last_solution_enu,
     }
     payload["place"] = place_gallery.summary()
+    payload["depth"] = {**depth_pipeline.status(), "last_result": depth_pipeline.last_result}
+    payload["yoloe"] = yoloe_finder.status()
     return payload
 
 
+def _add_anchor_bearings(entry: dict, ekf_snap: dict) -> dict:
+    """Posição (ENU) + direção/rumo (azimute da origem fixa e do drone) + distância da âncora."""
+    e, n = float(entry["enu"][0]), float(entry["enu"][1])
+    entry["bearing_from_origin_deg"] = round((math.degrees(math.atan2(e, n)) + 360.0) % 360.0, 1)
+    entry["distance_from_origin_m"] = round(math.hypot(e, n), 2)
+    de = e - float(ekf_snap.get("east_m", 0.0))
+    dn = n - float(ekf_snap.get("north_m", 0.0))
+    entry["bearing_from_drone_deg"] = round((math.degrees(math.atan2(de, dn)) + 360.0) % 360.0, 1)
+    entry["distance_m"] = round(math.hypot(de, dn), 2)
+    return entry
+
+
 def _model3d_payload() -> dict:
-    """Modelo 3D pronto p/ o POV sobreposto: âncoras em ENU (calculadas no backend) + contadores."""
+    """Modelo 3D/2D pronto p/ sobreposição: âncoras (Wi-Fi estimadas + visuais/gerais) em ENU,
+    com posição, precisão (sigma) e direção/rumo — somente quando georreferenciadas pela origem fixa."""
     from .geo import latlon_to_enu
     ref_lat, ref_lon, ref_alt = controller.state.ref_lat, controller.state.ref_lon, controller.state.ref_alt or 0.0
+    ekf_snap = controller.ekf.snapshot()
+    ref_ok = ref_lat is not None and ref_lon is not None
     anchors_enu: list[dict] = []
-    if ref_lat is not None and ref_lon is not None:
+    if ref_ok:
+        wifi_by_gid = {f"WIFI-{w.bssid.replace(':', '')[-6:]}": w for w in wifi_soop.anchors.values()}
         seen: set[str] = set()
         for a in controller.anchors.anchors.values():
-            e, n, u = latlon_to_enu(a.lat, a.lon, a.z, ref_lat, ref_lon, ref_alt)
             gid = str(a.id)
-            atype = getattr(a.anchor_type, "value", str(a.anchor_type))
-            anchors_enu.append({"id": gid, "type": atype, "wifi": atype.upper() == "WIFI",
-                                "enu": [round(e, 3), round(n, 3), round(u, 3)]})
+            atype = str(getattr(a.anchor_type, "value", a.anchor_type)).upper()
+            is_wifi = atype == "WIFI"
+            w = wifi_by_gid.get(gid) if is_wifi else None
+            e, n, u = latlon_to_enu(a.lat, a.lon, a.z, ref_lat, ref_lon, ref_alt)
+            entry = {
+                "id": gid, "type": atype, "wifi": is_wifi,
+                "visual": atype in ("OPTICAL", "VISUAL", "APRILTAG", "BEACON"),
+                "lat": a.lat, "lon": a.lon, "z": a.z,
+                "enu": [round(e, 3), round(n, 3), round(u, 3)],
+                "sigma_m": (w.sigma_m if w is not None else a.sigma),
+                "source": (w.source if w is not None else "manual"),
+                "samples": (w.samples if w is not None else 0),
+                "confidence": (w.confidence if w is not None else 1.0),
+                "estimated": bool(w is not None and (str(w.source).startswith("auto") or (w.samples or 0) > 0)),
+            }
+            if w is not None:
+                entry.update({"bssid": w.bssid, "ssid": w.ssid})
+            # Correlação 2D<->volumetria (YOLOE na imagem + profundidade): classe, bbox 2D e caixa 3D em ENU.
+            entry["class_name"] = getattr(a, "class_name", None)
+            entry["bbox_2d"] = getattr(a, "bbox_2d", None)
+            entry["size_m"] = getattr(a, "size_m", None)
+            if a.size_m and len(a.size_m) == 3:
+                sx, sy, sz = [float(v) for v in a.size_m]
+                entry["volumetry"] = {"size": [round(sx, 3), round(sy, 3), round(sz, 3)],
+                                      "min": [round(e - sx / 2, 3), round(n - sy / 2, 3), round(u - sz / 2, 3)],
+                                      "max": [round(e + sx / 2, 3), round(n + sy / 2, 3), round(u + sz / 2, 3)]}
+            anchors_enu.append(_add_anchor_bearings(entry, ekf_snap))
             seen.add(gid)
         for w in wifi_soop.anchors.values():
             gid = f"WIFI-{w.bssid.replace(':', '')[-6:]}"
             if gid in seen:
                 continue
             e, n, u = latlon_to_enu(w.lat, w.lon, w.z, ref_lat, ref_lon, ref_alt)
-            anchors_enu.append({"id": gid, "bssid": w.bssid, "ssid": w.ssid, "type": "WIFI", "wifi": True,
-                                "enu": [round(e, 3), round(n, 3), round(u, 3)]})
-    ekf_snap = controller.ekf.snapshot()
+            entry = {
+                "id": gid, "bssid": w.bssid, "ssid": w.ssid, "type": "WIFI", "wifi": True, "visual": False,
+                "lat": w.lat, "lon": w.lon, "z": w.z,
+                "enu": [round(e, 3), round(n, 3), round(u, 3)],
+                "sigma_m": w.sigma_m, "source": w.source, "samples": w.samples,
+                "confidence": w.confidence,
+                "estimated": bool(str(w.source).startswith("auto") or (w.samples or 0) > 0),
+            }
+            anchors_enu.append(_add_anchor_bearings(entry, ekf_snap))
+            seen.add(gid)
+    anchors_waiting = 0
+    if not ref_ok:
+        anchors_waiting = len(controller.anchors.anchors) + len(wifi_soop.anchors)
     return {
-        "ref": ({"lat": ref_lat, "lon": ref_lon, "alt_m": ref_alt} if ref_lat is not None else None),
+        "ref": ({"lat": ref_lat, "lon": ref_lon, "alt_m": ref_alt} if ref_ok else None),
+        "georef_ready": bool(ref_ok),
+        "anchors_waiting_georef": anchors_waiting,
         "pose_enu": {"east_m": ekf_snap["east_m"], "north_m": ekf_snap["north_m"], "alt_m": ekf_snap["alt_m"],
                      "yaw_deg": ekf_snap["yaw_deg"], "roll_deg": ekf_snap["roll_deg"], "pitch_deg": ekf_snap["pitch_deg"]},
         "anchors_enu": anchors_enu,
         "anchors_total": len(anchors_enu),
-        "wifi_anchors": len(wifi_soop.anchors),
+        "visual_anchors": sum(1 for a in anchors_enu if a.get("visual")),
+        "wifi_anchors": sum(1 for a in anchors_enu if a.get("wifi")),
         "cloud_seq": controller.slam._cloud_seq,
         "cloud_total": len(controller.slam.cloud),
-        "mesh_rev": controller.slam._mesh_rev,
+        "mesh_rev": _current_mesh_rev(),
+        "dense_mesh": dense_surface.counts(),
         "cells": len(controller.mapper.grid),
         "active_scene": controller.state.active_scene,
         "nav": controller.status_payload().get("nav"),
@@ -398,11 +480,220 @@ def _maybe_persist_dynamic(force: bool = False) -> None:
         pass
 
 
+# ===== Profundidade da câmera -> nuvem/faces + YOLOE na imagem -> âncoras com volumetria =====
+class DepthConfigRequest(BaseModel):
+    source: str | None = None
+    fov_deg: float | None = None
+    min_depth_m: float | None = None
+    max_depth_m: float | None = None
+    orb_features: int | None = None
+    orb_min_baseline_m: float | None = None
+    binocular_baseline_m: float | None = None
+    binocular_layout: str | None = None
+    binocular_num_disparities: int | None = None
+    model_input_size: int | None = None
+    sample_step_px: int | None = None
+    model_scale: float | None = None
+    surface_only: bool | None = None
+    surface_voxel_m: float | None = None
+    dense_mesh: bool | None = None
+
+
+class YoloeConfigRequest(BaseModel):
+    enabled: bool | None = None
+    confidence: float | None = None
+    imgsz: int | None = None
+    iou: float | None = None
+
+
+class DepthProcessRequest(BaseModel):
+    image_b64: str | None = None
+    fix_anchors: bool = True
+
+
+def _decode_b64_image(image_b64: str | None):
+    if not image_b64:
+        return None
+    try:
+        raw = base64.b64decode(str(image_b64).split(",")[-1])
+        arr = np.frombuffer(raw, dtype=np.uint8)
+        return cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    except Exception:
+        return None
+
+
+def _ingest_depth_points(points: list[dict]) -> int:
+    from .slam import CloudPoint
+    if not points:
+        return 0
+    added = controller.slam.ingest_cloud_points([
+        CloudPoint(x=float(p["x"]), y=float(p["y"]), z=float(p["z"]),
+                   r=int(p.get("r", 128)), g=int(p.get("g", 128)), b=int(p.get("b", 128)), conf=1.0)
+        for p in points
+    ])
+    if added:
+        controller.dynamic_dirty = True
+    return added
+
+
+def _run_depth_yolo(image_bgr, pose: dict, force_yolo: bool = False) -> dict:
+    """Frame -> profundidade (ORB/binocular/modelo) na nuvem/faces + YOLOE na imagem -> âncoras com volumetria."""
+    out: dict = {"depth": None, "cloud_added": 0, "detections": [], "anchors_fixed": []}
+    if image_bgr is None or image_bgr.size == 0:
+        return out
+    dres = depth_pipeline.process_frame(image_bgr, pose)
+    pts = dres.get("points") or []
+    # Casca externa (padrão leve): exclui pontos internos/duplicados antes de entrar na nuvem.
+    if depth_pipeline.config.get("surface_only", True):
+        pts_cloud = prune_interior_points(pts, float(depth_pipeline.config.get("surface_voxel_m", 0.15) or 0.15))
+    else:
+        pts_cloud = pts
+    out["cloud_added"] = _ingest_depth_points(pts_cloud)
+    out["cloud_pruned"] = max(0, len(pts) - len(pts_cloud))
+    # Malha densa da grade de profundidade (faces texturizadas) — binocular e image-to-depth.
+    src = str(depth_pipeline.config.get("source", "off"))
+    if depth_pipeline.config.get("dense_mesh", True) and len(pts) >= 6 and src in ("binocular", "model"):
+        step_px = int(depth_pipeline.config.get("sample_step_px", 14) or 14)
+        max_edge = 0.6 if src == "binocular" else 1.2
+        out["dense_mesh"] = dense_surface.add_frame(pts, step_px=step_px, max_edge_m=max_edge)
+    out["depth"] = {k: v for k, v in dres.items() if k != "points"}
+    out["depth"]["points_sample"] = pts[:5]
+    out["depth"]["points_pruned"] = out["cloud_pruned"]
+    use_yolo = force_yolo or bool(yoloe_finder.config.get("enabled"))
+    if use_yolo:
+        # No modo binocular o frame é o par lado a lado (ou empilhado): o YOLOE roda só na imagem
+        # de referência (esquerda), a mesma em que os pontos de profundidade têm coordenadas (u,v).
+        yolo_img = image_bgr
+        if src == "binocular":
+            if depth_pipeline.config.get("binocular_layout", "sbs") == "tb":
+                yolo_img = image_bgr[: image_bgr.shape[0] // 2]
+            else:
+                yolo_img = image_bgr[:, : image_bgr.shape[1] // 2]
+            if yolo_img is None or yolo_img.size == 0:
+                yolo_img = image_bgr
+        yoloe_finder.configure({"fov_deg": depth_pipeline.config.get("fov_deg", 70.0)})
+        dets = yoloe_finder.detect(yolo_img)
+        out["detections"] = [{k: v for k, v in d.items() if k != "mask_polygons"} for d in dets]
+        ref_lat, ref_lon = controller.state.ref_lat, controller.state.ref_lon
+        if dets and ref_lat is not None and ref_lon is not None:
+            h, w = yolo_img.shape[:2]
+            ekf = controller.ekf.snapshot()
+            pose_w = {"east_m": ekf["east_m"], "north_m": ekf["north_m"], "alt_m": ekf["alt_m"],
+                      "yaw_deg": ekf["yaw_deg"], "roll_deg": ekf["roll_deg"], "pitch_deg": ekf["pitch_deg"]}
+            fixed = yoloe_finder.fix_anchors(dets, pts, pose_w, controller.anchors, ref_lat, ref_lon,
+                                             controller.state.ref_alt or 0.0, image_size=(w, h))
+            out["anchors_fixed"] = fixed
+    if out["cloud_added"] or out["anchors_fixed"] or (out.get("dense_mesh") or {}).get("faces_added"):
+        _sse_publish("model", _model3d_payload())
+    return out
+
+
+async def _depth_ticker() -> None:
+    """Durante o mapeamento: cada frame novo da câmera gera nuvem/faces (profundidade) + âncoras (YOLOE)."""
+    global _last_depth_frame_ts
+    while True:
+        await asyncio.sleep(0.4)
+        try:
+            if not controller.mapping_active:
+                continue
+            if depth_pipeline.config.get("source", "off") == "off" and not yoloe_finder.config.get("enabled"):
+                continue
+            raw = udp_receiver.latest_jpeg
+            ts = udp_receiver.latest_frame_ts
+            if not raw or ts == _last_depth_frame_ts:
+                continue
+            _last_depth_frame_ts = ts
+            img = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_COLOR)
+            if img is None:
+                continue
+            ekf = controller.ekf.snapshot()
+            pose = {"east_m": ekf["east_m"], "north_m": ekf["north_m"], "alt_m": ekf["alt_m"],
+                    "yaw_deg": ekf["yaw_deg"], "roll_deg": ekf["roll_deg"], "pitch_deg": ekf["pitch_deg"]}
+            _run_depth_yolo(img, pose)
+        except Exception:
+            pass
+
+
+@app.get("/api/depth/config")
+def api_depth_config_get() -> dict:
+    return {"ok": True, **depth_pipeline.status()}
+
+
+@app.post("/api/depth/config")
+def api_depth_config_set(req: DepthConfigRequest) -> dict:
+    cfg = depth_pipeline.configure(req.model_dump(exclude_none=True))
+    db.set_kv("depth_config", cfg)
+    yoloe_finder.configure({"fov_deg": cfg.get("fov_deg", 70.0)})
+    out = {"ok": True, **depth_pipeline.status()}
+    _emit_event("depth_config", out, {"type": "depth_config", **out})
+    return out
+
+
+@app.post("/api/depth/process")
+def api_depth_process(req: DepthProcessRequest | None = None) -> dict:
+    req = req or DepthProcessRequest()
+    img = _decode_b64_image(req.image_b64) if req.image_b64 else None
+    if img is None:
+        raw = udp_receiver.latest_jpeg
+        if not raw:
+            raise HTTPException(status_code=422, detail="Sem imagem: envie image_b64 ou conecte a câmera (UDP/RTSP).")
+        img = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if img is None:
+        raise HTTPException(status_code=422, detail="Imagem inválida.")
+    ekf = controller.ekf.snapshot()
+    pose = {"east_m": ekf["east_m"], "north_m": ekf["north_m"], "alt_m": ekf["alt_m"],
+            "yaw_deg": ekf["yaw_deg"], "roll_deg": ekf["roll_deg"], "pitch_deg": ekf["pitch_deg"]}
+    res = _run_depth_yolo(img, pose, force_yolo=bool(req.fix_anchors and yoloe_finder.config.get("enabled")))
+    return {"ok": True, **res, "cloud_total": len(controller.slam.cloud), "mesh_rev": _current_mesh_rev(),
+            "anchors_total": len(controller.anchors.anchors)}
+
+
+@app.post("/api/depth/model/download")
+def api_depth_model_download() -> dict:
+    ok = depth_pipeline.download_model()
+    return {"ok": ok, **depth_pipeline.status()}
+
+
+@app.get("/api/yoloe/status")
+def api_yoloe_status() -> dict:
+    return {"ok": True, **yoloe_finder.status()}
+
+
+@app.post("/api/yoloe/config")
+def api_yoloe_config(req: YoloeConfigRequest) -> dict:
+    cfg = yoloe_finder.configure(req.model_dump(exclude_none=True))
+    db.set_kv("yoloe_config", {k: cfg.get(k) for k in ("enabled", "confidence", "imgsz", "iou")})
+    yoloe_finder.configure({"fov_deg": depth_pipeline.config.get("fov_deg", 70.0)})
+    out = {"ok": True, **yoloe_finder.status()}
+    _emit_event("yoloe_config", out, {"type": "yoloe_config", **out})
+    return out
+
+
+@app.post("/api/yoloe/anchors")
+def api_yoloe_anchors(req: DepthProcessRequest | None = None) -> dict:
+    """YOLOE na imagem (frame atual ou image_b64) -> âncoras visuais com bbox 2D <-> volumetria 3D."""
+    req = req or DepthProcessRequest()
+    img = _decode_b64_image(req.image_b64) if req.image_b64 else None
+    if img is None:
+        raw = udp_receiver.latest_jpeg
+        if not raw:
+            raise HTTPException(status_code=422, detail="Sem imagem: envie image_b64 ou conecte a câmera.")
+        img = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if img is None:
+        raise HTTPException(status_code=422, detail="Imagem inválida.")
+    ekf = controller.ekf.snapshot()
+    pose = {"east_m": ekf["east_m"], "north_m": ekf["north_m"], "alt_m": ekf["alt_m"],
+            "yaw_deg": ekf["yaw_deg"], "roll_deg": ekf["roll_deg"], "pitch_deg": ekf["pitch_deg"]}
+    res = _run_depth_yolo(img, pose, force_yolo=True)
+    return {"ok": True, **res, "anchors_total": len(controller.anchors.anchors)}
+
+
 @app.on_event("startup")
 async def on_startup() -> None:
     global _main_loop
     _main_loop = asyncio.get_running_loop()
     asyncio.create_task(_status_ticker())
+    asyncio.create_task(_depth_ticker())
     host = os.getenv("E88_UDP_HOST", "0.0.0.0")
     port = int(os.getenv("E88_UDP_PORT", "8888"))
     await udp_receiver.start(host=host, port=port)
@@ -792,6 +1083,7 @@ def api_scenes_save(req: SceneSaveRequest) -> dict:
 
 @app.post("/api/scenes/load")
 def api_scenes_load(req: SceneLoadRequest) -> dict:
+    dense_surface.clear()
     res = controller.load_and_localize_scene(req.name, ranges=req.ranges or None)
     if res is None:
         raise HTTPException(status_code=404, detail="Scene not found")
@@ -981,8 +1273,28 @@ def api_motor_start_all(payload: dict | None = None) -> dict:
 
 @app.get("/api/wifi/anchors")
 def api_wifi_anchors_list() -> dict:
+    """Wi-Fi estimados: lat/lon + ENU + direção/rumo (azimute da origem fixa e do drone) quando georreferenciados."""
+    from .geo import latlon_to_enu
+    ref_lat, ref_lon, ref_alt = controller.state.ref_lat, controller.state.ref_lon, controller.state.ref_alt or 0.0
+    ref_ok = ref_lat is not None and ref_lon is not None
+    ekf_snap = controller.ekf.snapshot()
+    anchors_out: list[dict] = []
+    for a in wifi_soop.anchors.values():
+        d = a.model_dump(mode="json")
+        d["estimated"] = bool(str(a.source).startswith("auto") or (a.samples or 0) > 0)
+        if ref_ok:
+            e, n, u = latlon_to_enu(a.lat, a.lon, a.z, ref_lat, ref_lon, ref_alt)
+            d["enu"] = [round(e, 3), round(n, 3), round(u, 3)]
+            tmp = {"enu": d["enu"]}
+            _add_anchor_bearings(tmp, ekf_snap)
+            d.update({k: tmp[k] for k in ("bearing_from_origin_deg", "distance_from_origin_m",
+                                          "bearing_from_drone_deg", "distance_m")})
+        anchors_out.append(d)
     return {
-        "anchors": [a.model_dump(mode="json") for a in wifi_soop.anchors.values()],
+        "ok": True,
+        "ref": ({"lat": ref_lat, "lon": ref_lon, "alt_m": ref_alt} if ref_ok else None),
+        "georef_ready": bool(ref_ok),
+        "anchors": anchors_out,
         "last_scan": wifi_soop.last_scan,
         "last_solution_enu": wifi_soop.last_solution_enu,
     }
@@ -1223,8 +1535,11 @@ def api_map_cloud(limit: int = 25000, since_seq: int = 0) -> dict:
 @app.get("/api/map/mesh")
 def api_map_mesh(faces: bool = True, max_faces: int = 12000) -> dict:
     if not faces:
-        return {"vertices": [], "colors": [], "faces": [], "face_count": 0, "rev": controller.slam._mesh_rev}
-    return controller.slam.build_surface_faces(max_faces=max(100, min(50_000, max_faces)))
+        return {"vertices": [], "colors": [], "faces": [], "face_count": 0, "rev": _current_mesh_rev()}
+    lim = max(100, min(50_000, max_faces))
+    if dense_surface.has_faces():
+        return dense_surface.mesh(max_faces=lim)
+    return controller.slam.build_surface_faces(max_faces=lim)
 
 @app.get("/api/map/cells")
 def api_map_cells(min_hits: int = 1) -> dict:

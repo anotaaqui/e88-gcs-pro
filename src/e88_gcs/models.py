@@ -22,12 +22,16 @@ class AnchorType(str, Enum):
 
 
 class Anchor(BaseModel):
-    id: str = Field(..., min_length=1, max_length=32)
+    id: str = Field(..., min_length=1, max_length=64)
     anchor_type: AnchorType = AnchorType.UWB
     lat: float = Field(..., ge=-90.0, le=90.0)
     lon: float = Field(..., ge=-180.0, le=180.0)
     z: float = 0.0
     sigma: float = Field(0.35, gt=0.01, le=50.0)
+    # Correlação 2D<->volumetria (YOLOE na imagem + profundidade): classe, bbox 2D e tamanho 3D (m).
+    class_name: str | None = None
+    bbox_2d: list[float] | None = None
+    size_m: list[float] | None = None
 
 
 class RangeMeasurement(BaseModel):
