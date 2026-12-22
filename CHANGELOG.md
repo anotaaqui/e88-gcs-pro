@@ -1,5 +1,10 @@
 # Changelog — E88 GCS Pro
 
+## 0.8.1 (2026-12-22)
+
+- Correção da malha densa no par pseudo-estéreo: pontos do par levam `gu/gv` (grade do matcher 640×480) além de `u/v` (imagem original, máscara YOLOE); `DenseSurfaceBuilder` usa `gu/gv`. Antes, imagens fora de 640×480 (ex.: Flickr1024 retrato) geravam 0 faces.
+- Validação outdoor sem baseline/EKF: 13 pares (Flickr1024 e Holopix50k): Flickr1024 7/7 passam no gate ORB (dx 2–122 px, dy ≤2,9 px), nrs-edge 95–100% válido (~1 s) vs SGBM 29–64% (~0,2 s), malha 471–2.279 faces; Holopix50k tem paralaxe ~0–5 px/reversa e é rejeitado pelo gate.
+
 ## 0.8.0 (2026-12-22)
 
 - Captura por passo em par (pseudo-estéreo): captura 1 → desloca direita (12 cm padrão) → captura 2 → disparidade/baseline → gira passo; sessão event-driven (`/api/mapping/pairs/start|stop|status`, SSE `pair_step`), sem polling de 0,4 s durante os pares.

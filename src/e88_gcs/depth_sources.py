@@ -558,7 +558,10 @@ class DenseSurfaceBuilder:
         cells: dict[tuple[int, int], dict] = {}
         for p in points:
             try:
-                u, v = int(p.get("u", -1)), int(p.get("v", -1))
+                # gu/gv = coordenadas da grade no referencial do matcher (p.ex. par nrs-edge 640x480);
+                # u/v ficam na imagem original (para a máscara do YOLOE). Sem gu/gv usa u/v.
+                u = int(p.get("gu", p.get("u", -1)))
+                v = int(p.get("gv", p.get("v", -1)))
             except Exception:
                 continue
             if u < 0 or v < 0:

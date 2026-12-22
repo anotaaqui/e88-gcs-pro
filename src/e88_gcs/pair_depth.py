@@ -324,7 +324,8 @@ def disparity_to_points(disp_result: dict, img1_bgr: np.ndarray, pose1: dict, ba
             vo = min(h_orig - 1, max(0, int(round((v + 0.5) * sy))))
             b, g, r = img1_bgr[vo, uo]
             pts.append({"x": round(float(P[0]), 3), "y": round(float(P[1]), 3), "z": round(float(P[2]), 3),
-                        "r": int(r), "g": int(g), "b": int(b), "u": uo, "v": vo})
+                        "r": int(r), "g": int(g), "b": int(b), "u": uo, "v": vo,
+                        "gu": int(u), "gv": int(v)})
             depths.append(z)
             if len(pts) >= max_points:
                 break

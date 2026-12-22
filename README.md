@@ -1,4 +1,10 @@
-# E88 GCS Pro v49 (0.8.0)
+# E88 GCS Pro v49 (0.8.1)
+
+## 0.8.1 — Correção da malha densa no par pseudo‑estéreo (grade do matcher × imagem original)
+
+- `disparity_to_points` passou a gravar `gu`/`gv` (célula na grade do matcher, ex.: nrs‑edge 640×480) além de `u`/`v` na imagem original (usados pela máscara do YOLOE); `DenseSurfaceBuilder.add_frame` usa `gu/gv` quando presentes.
+- Antes, em imagens fora da proporção 640×480 (ex.: retrato 650×1000 do Flickr1024), a grade em coordenadas originais não era adjacente ao passo do matcher e a malha densa saía com 0 faces; agora gera faces normalmente (ex.: Flickr1024 #12 paisagem → 990 faces; #21 rua → 2.279 faces). Validado em 13 pares outdoor (Flickr1024/Holopix50k) sem baseline/EKF: ORB aprovou os 7 pares Flickr1024 (paralaxe horizontal 2–122 px) e rejeitou os Holopix50k (paralaxe ~0–5 px/reversa); nrs‑edge 95–100% denso vs SGBM 29–64% em ~1 s vs ~0,2 s.
+- Testes: suíte local 52 passed (2 falhas pré‑existentes).
 
 ## 0.8.0 — Mapeamento por passo em PAR (pseudo‑estéreo) com baseline EKF/Kalman + fluxo óptico; monocular como padrão, binocular (beta) com baseline estimada
 
