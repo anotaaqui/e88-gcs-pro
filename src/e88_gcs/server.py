@@ -54,7 +54,7 @@ WEB_HTML = BASE_DIR / "web" / "e88_gcs_pro.html"
 DATA_DIR = Path(os.environ.get("E88_GCS_DATA_DIR", str(BASE_DIR / "data")))
 OTA_DIR = DATA_DIR / "ota"
 
-app = FastAPI(title="E88 GCS Pro Backend", version="0.8.1")
+app = FastAPI(title="E88 GCS Pro Backend", version="0.9.0")
 
 # Token opcional de LAN: se E88_GCS_TOKEN estiver definido, mutações exigem
 # header X-GCS-Token. Sem a variável, comportamento atual (LAN confiável).
@@ -75,7 +75,7 @@ place_gallery = PlaceGallery(DATA_DIR / "place_gallery")
 # Profundidade da câmera (ORB / binocular / image-to-depth ONNX) -> nuvem/faces do mapa 3D.
 depth_pipeline = DepthPipeline()
 # Malha densa triangulada da grade de profundidade (faces texturizadas) acumulada no mapeamento.
-dense_surface = DenseSurfaceBuilder()
+dense_surface = DenseSurfaceBuilder(voxel_m=0.06)
 # Captura em par (pseudo-estéreo): disparidade nrs-edge ONNX (compacto, Apache-2.0) com fallback SGBM.
 pair_matcher = PairStereoMatcher()
 # Sessão de mapeamento por passo em par: captura1 -> move direita -> captura2 -> gira.
@@ -578,7 +578,7 @@ def _run_depth_yolo(image_bgr, pose: dict, force_yolo: bool = False) -> dict:
     src = str(depth_pipeline.config.get("source", "off"))
     if depth_pipeline.config.get("dense_mesh", True) and len(pts) >= 6 and src in ("binocular", "model"):
         step_px = int(depth_pipeline.config.get("sample_step_px", 14) or 14)
-        max_edge = 0.6 if src == "binocular" else 1.2
+        max_edge = 1.0 if src == "binocular" else 1.2
         out["dense_mesh"] = dense_surface.add_frame(pts, step_px=step_px, max_edge_m=max_edge)
     out["depth"] = {k: v for k, v in dres.items() if k != "points"}
     out["depth"]["points_sample"] = pts[:5]
@@ -778,7 +778,7 @@ def _run_pair_yolo(img1_bgr, img2_bgr, pose1: dict, pose2: dict, b_cmd_m: float,
     out["cloud_pruned"] = max(0, len(pts) - len(pts_cloud))
     out["cloud_added"] = _ingest_depth_points(pts_cloud)
     if depth_pipeline.config.get("dense_mesh", True) and len(pts) >= 6 and src in ("binocular", "model"):
-        max_edge = 0.6 if src == "binocular" else 1.2
+        max_edge = 1.0 if src == "binocular" else 1.2
         out["dense_mesh"] = dense_surface.add_frame(pts, step_px=step, max_edge_m=max_edge)
     out["points_total"] = len(pts)
 
@@ -2037,6 +2037,56 @@ async def api_c3_uplink(pkt: C3RelayPacket) -> dict:
     await _broadcast_json({"type": "c3_uplink", "packet": norm})
     return {"ok": True, "packet": norm}
 
+def _esp32_bbox_refs(max_refs: int = 96) -> dict:
+    """Vetores de bbox (referência/obstáculo) p/ o ESP32-S3 embarcado: APENAS
+    [minE, minN, minU, maxE, maxN, maxU] em metros ENU (+ meta mínima id/classe alinhada por índice).
+    Sem nuvem, sem malha, sem imagens — só os vetores."""
+    from .geo import latlon_to_enu
+    max_refs = max(1, min(256, int(max_refs or 96)))
+    refs: list[list[float]] = []
+    meta: list[dict] = []
+    skipped = 0
+    ref_lat, ref_lon = controller.state.ref_lat, controller.state.ref_lon
+    if ref_lat is None or ref_lon is None:
+        return {"refs": refs, "meta": meta, "count": 0, "skipped_sem_volumetria": 0,
+                "skipped_sem_georef": len(controller.anchors.anchors)}
+    for a in controller.anchors.anchors.values():
+        sm = getattr(a, "size_m", None)
+        if not sm or len(sm) != 3:
+            skipped += 1
+            continue
+        e, n, u = latlon_to_enu(a.lat, a.lon, a.z, ref_lat, ref_lon, controller.state.ref_alt or 0.0)
+        sx, sy, sz = [float(v) for v in sm]
+        refs.append([round(e - sx / 2, 3), round(n - sy / 2, 3), round(u - sz / 2, 3),
+                     round(e + sx / 2, 3), round(n + sy / 2, 3), round(u + sz / 2, 3)])
+        meta.append({"id": str(a.id),
+                     "cls": str(getattr(a, "class_name", None) or getattr(getattr(a, "anchor_type", None), "value", a.anchor_type)),
+                     "sigma": round(float(getattr(a, "sigma", 0) or 0), 2)})
+        if len(refs) >= max_refs:
+            break
+    return {"refs": refs, "meta": meta, "count": len(refs), "skipped_sem_volumetria": skipped}
+
+
+@app.get("/api/esp32/bbox-refs")
+def api_esp32_bbox_refs(max_refs: int = 96) -> dict:
+    """Baixa só os vetores de bbox das referências (formato compacto p/ o ESP32-S3)."""
+    payload = _esp32_bbox_refs(max_refs=max_refs)
+    return {"ok": True, "cmd": "anchors_bbox", "units": "m_ENU", "frame": "minE,minN,minU,maxE,maxN,maxU",
+            "bytes": len(json.dumps(payload["refs"], separators=(",", ":")).encode("utf-8")), **payload}
+
+
+@app.post("/api/esp32/send-bbox-refs")
+def api_esp32_send_bbox_refs(max_refs: int = 48) -> dict:
+    """Envia ao ESP32-S3 (UDP do drone + downlink C3) apenas os vetores de bbox."""
+    payload = _esp32_bbox_refs(max_refs=max_refs)
+    msg = {"cmd": "anchors_bbox", "refs": payload["refs"], "meta": payload["meta"]}
+    sent = udp_receiver.send_to_drone(msg)
+    queued = topology.queue_c3_downlink("anchors_bbox", msg)
+    flushed = _flush_c3_outbox_serial()
+    return {"ok": True, "sent_udp": bool(sent), "queued_c3": queued, "flushed_usb": flushed,
+            "count": payload["count"], "skipped_sem_volumetria": payload.get("skipped_sem_volumetria", 0)}
+
+
 @app.post("/api/s3/sync-map")
 def api_s3_sync_map(req: S3MapSyncRequest) -> dict:
     bundle = wifi_soop.export_esp32_s3_map(
@@ -2045,9 +2095,12 @@ def api_s3_sync_map(req: S3MapSyncRequest) -> dict:
     )
     bundle["waypoints"] = req.waypoints
     bundle["collector_rule"] = "esp32_s3_drone_only_never_base"
+    _bb = _esp32_bbox_refs(max_refs=64)
+    bundle["bbox_refs"] = _bb["refs"]          # apenas vetores de bbox (refs/obstáculos)
+    bundle["bbox_refs_meta"] = _bb["meta"]
     queued = topology.queue_c3_downlink("reference_map_sync", bundle)
     flushed_usb = _flush_c3_outbox_serial()
-    return {"ok": True, "queued": queued, "flushed_usb": flushed_usb, "anchors_count": len(bundle.get("anchors", [])), "waypoints_count": len(req.waypoints)}
+    return {"ok": True, "queued": queued, "flushed_usb": flushed_usb, "anchors_count": len(bundle.get("anchors", [])), "waypoints_count": len(req.waypoints), "bbox_refs_count": _bb["count"]}
 
 @app.post("/api/e88/command")
 def api_e88_command(req: E88DirectCommand) -> dict:

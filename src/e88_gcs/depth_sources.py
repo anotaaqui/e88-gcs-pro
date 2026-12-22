@@ -25,14 +25,14 @@ DEFAULTS: dict = {
     "source": "model",                     # model (monocular, padrão) | binocular (beta) | orb | off
     "fov_deg": 70.0,                       # FOV horizontal (graus) da câmera usada na nuvem
     "min_depth_m": 0.4,
-    "max_depth_m": 25.0,
+    "max_depth_m": 50.0,
     "orb_features": 800,
     "orb_min_baseline_m": 0.06,
     "binocular_baseline_m": 0.06,
     "binocular_layout": "sbs",             # sbs = lado a lado (esquerda|direita)
     "binocular_num_disparities": 64,
     "model_input_size": 280,
-    "sample_step_px": 14,
+    "sample_step_px": 4,                  # grade densa (validada no KITTI: passo 12 deixava a nuvem esparsa)
     "model_scale": 0.0,                    # 0 = calibra escala pela geometria do piso
     "surface_only": True,                  # casca externa: exclui pontos internos/duplicados (padrão leve)
     "surface_voxel_m": 0.15,

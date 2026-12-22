@@ -1,5 +1,16 @@
 # Changelog — E88 GCS Pro
 
+## 0.9.0 (2026-12-22)
+
+- Grade densa: sample_step_px padrao 4, max_depth_m 50, DenseSurfaceBuilder voxel 0,06 e aresta binocular 1,0 m.
+- FOV configuravel na UI (FW/EKF) + profundidade maxima, persistidos em /api/depth/config.
+- YOLOE detecta em tiles de 512 px para imagens panoramicas (proporcao > 1,6) com NMS.
+- YOLOE 29 classes: + meio-fio, parede, linha dupla de pista, linha simples de pista, janela, lixeira, banco de praca, mesa, telhado, rua (porta/muro ja existiam). Modelo em models/yoloe-26n-seg.onnx (fora do git).
+- Volumetria por cluster de profundidade (mediana +- max(1,2 m, 35%)) + AABB percentis 5-95 em fix_anchors.
+- ESP32-S3: GET /api/esp32/bbox-refs e POST /api/esp32/send-bbox-refs enviam apenas vetores de bbox [minE,minN,minU,maxE,maxN,maxU]; sync-map inclui bbox_refs; firmware guarda ate 64 vetores (pollBboxRefsUdp, sem lib nova).
+- Baseline do par calculada por estimate_baseline e usada em todas as inferencias (binocular, monocular escalado, nuvem/malha, volumetria).
+- Testes: tests/test_v09_improvements.py; suite local 55 passed (2 falhas pre-existentes). Baseline de reversao: tag v0.8.1-base (0c740f2).
+
 ## 0.8.1 (2026-12-22)
 
 - Correção da malha densa no par pseudo-estéreo: pontos do par levam `gu/gv` (grade do matcher 640×480) além de `u/v` (imagem original, máscara YOLOE); `DenseSurfaceBuilder` usa `gu/gv`. Antes, imagens fora de 640×480 (ex.: Flickr1024 retrato) geravam 0 faces.

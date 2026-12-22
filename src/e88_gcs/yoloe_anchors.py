@@ -130,10 +130,69 @@ class YoloeAnchorFinder:
         }
 
     def detect(self, image_bgr: np.ndarray) -> list[dict]:
-        """YOLOE na imagem: lista de detecções {class_name, confidence, bbox [x1,y1,x2,y2], mask_polygons}."""
+        """YOLOE na imagem: lista de detecções {class_name, confidence, bbox [x1,y1,x2,y2], mask_polygons}.
+        Imagem panorâmica (proporção > 1,6) usa tiles de 512 px sobrepostos: num panorama inteiro o
+        letterbox reduz os objetos a ~20 px e o modelo quase não detecta (validado no KITTI)."""
         with self._lock:
             if not self._ensure_model():
                 return []
+            if image_bgr is None or image_bgr.size == 0:
+                return []
+            h, w = image_bgr.shape[:2]
+            if w >= 900 and w / max(h, 1) > 1.6:
+                return self._detect_tiled(image_bgr, w, h)
+            return self._detect_single(image_bgr)
+
+    def _detect_tiled(self, image_bgr: np.ndarray, w: int, h: int) -> list[dict]:
+        """Detecta em tiles de 512 px (stride 384, overlap 128) e funde com NMS por classe."""
+        tw = 512
+        step = tw - 128
+        starts = list(range(0, max(1, w - tw + 1), step))
+        if not starts:
+            starts = [0]
+        elif starts[-1] != w - tw:
+            starts.append(max(0, w - tw))
+        raw: list[dict] = []
+        for sx in starts:
+            tile = image_bgr[:, sx:sx + tw]
+            for d in self._detect_single(tile):
+                polys: list = []
+                for poly in _normalize_polygons(d.get("mask_polygons")):
+                    arr = np.asarray(poly, dtype=float)
+                    if len(arr):
+                        arr = arr.copy()
+                        arr[:, 0] += float(sx)
+                        polys.append(arr.tolist())
+                raw.append({
+                    "class_name": d["class_name"], "confidence": d["confidence"],
+                    "bbox": [round(float(d["bbox"][0]) + sx, 1), d["bbox"][1],
+                             round(float(d["bbox"][2]) + sx, 1), d["bbox"][3]],
+                    "mask_polygons": polys[0] if len(polys) == 1 else polys,
+                })
+        raw.sort(key=lambda x: -x["confidence"])
+        keep: list[dict] = []
+        for d in raw:
+            dup = False
+            for k in keep:
+                if k["class_name"] != d["class_name"]:
+                    continue
+                a, b = d["bbox"], k["bbox"]
+                ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
+                ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
+                inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+                ua = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+                if ua > 0 and inter / ua > 0.45:
+                    dup = True
+                    break
+            if not dup:
+                keep.append(d)
+        self.last_result = {"detections": len(keep), "classes": sorted({d["class_name"] for d in keep}),
+                            "ts": time.time(), "tiled": True, "tiles": len(starts)}
+        return keep
+
+    def _detect_single(self, image_bgr: np.ndarray) -> list[dict]:
+        """Uma passada do YOLOE (imgsz configurado) numa imagem/tile."""
+        if True:
             h, w = image_bgr.shape[:2]
             try:
                 results = self._model.predict(source=image_bgr, conf=float(self.config["confidence"]),
@@ -210,15 +269,24 @@ class YoloeAnchorFinder:
                             pass
             mask_used = len(in_mask) >= 6
             inside = in_mask if mask_used else in_bbox
+            # Cluster de profundidade: remove fundo atrás / solo à frente que vazam na bbox/máscara
+            # (validado no KITTI: sem isto a AABB volumétrica estica para o fundo e erra o volume).
+            if len(inside) >= 20:
+                _ys_all = np.array([float(q["y"]) for q in inside])
+                _med = float(np.median(_ys_all))
+                _gate = max(1.2, 0.35 * abs(_med))
+                _kept = [q for q in inside if abs(float(q["y"]) - _med) <= _gate]
+                if len(_kept) >= 6:
+                    inside = _kept
             pos = None
             size = None
             method = None
             if len(inside) >= 6:
                 xs = [float(q["x"]) for q in inside]; ys = [float(q["y"]) for q in inside]; zs = [float(q["z"]) for q in inside]
                 if len(inside) >= 20:
-                    # AABB robusto: percentis 2-98 descartam pontos de borda/fundo que vazam na máscara.
-                    lo = [float(np.percentile(v, 2)) for v in (xs, ys, zs)]
-                    hi = [float(np.percentile(v, 98)) for v in (xs, ys, zs)]
+                    # AABB robusto: percentis 5-95 (após o cluster) descartam bordas/outliers.
+                    lo = [float(np.percentile(v, 5)) for v in (xs, ys, zs)]
+                    hi = [float(np.percentile(v, 95)) for v in (xs, ys, zs)]
                 else:
                     lo = [min(xs), min(ys), min(zs)]; hi = [max(xs), max(ys), max(zs)]
                 pos = ((lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0)

@@ -493,7 +493,7 @@
                 <option value="off">Desligada</option>
               </select>
             </label>
-            <label>Passo da grade (px) <input id="depthStep" type="number" min="4" max="64" step="2" value="12" /></label>
+            <label>Passo da grade (px) <input id="depthStep" type="number" min="4" max="64" step="1" value="4" /></label>
           </div>
           <div class="grid2" style="margin-top:4px">
             <label>Movimento à direita por passo (cm) <input id="depthPairMoveCm" type="number" min="2" max="50" step="1" value="12" /></label>
@@ -508,6 +508,10 @@
               </select>
             </label>
             <div style="font-size:9px;color:#64748b;display:flex;align-items:end">Baseline = EKF/Kalman + fluxo óptico + barômetro (fundida com o comando), sem piso.</div>
+          </div>
+          <div class="grid2" style="margin-top:4px">
+            <label>FOV da câmera (°) <input id="depthFov" type="number" min="30" max="150" step="1" value="70" /></label>
+            <label>Profundidade máx (m) <input id="depthMaxM" type="number" min="5" max="80" step="5" value="50" /></label>
           </div>
           <div class="grid2" style="margin-top:4px">
             <label style="font-size:10px;color:#94a3b8;display:flex;align-items:center;gap:4px">
@@ -1333,11 +1337,13 @@
       state.showCloud = !state.showCloud;
       $('btnToggleCloud').classList.toggle('ok', state.showCloud);
       if (cloudPointsObj) cloudPointsObj.visible = state.showCloud;
+      if (state.showCloud) refreshMapData();
     };
     $('btnToggleFaces').onclick = () => {
       state.showFaces = !state.showFaces;
       $('btnToggleFaces').classList.toggle('ok', state.showFaces);
       if (meshSurfaceObj) meshSurfaceObj.visible = state.showFaces;
+      if (state.showFaces) refreshMapData();
     };
     $('btnCamReset').onclick = () => { controls3d.target.set(0, 0, 0); cam3d.position.set(0, 6, 12); controls3d.update(); };
     $('alphaCam').oninput = () => { $('povDroneCam').style.opacity = $('alphaCam').value; };
@@ -1539,7 +1545,7 @@
           }
         }
         if (state.showFaces) {
-          const mRes = await fetch(`${apiBase()}/api/map/mesh?faces=true&max_faces=10000`);
+          const mRes = await fetch(`${apiBase()}/api/map/mesh?faces=true&max_faces=30000`);
           if (mRes.ok) {
             const mData = await mRes.json();
             const verts = mData.vertices || [], faces = mData.faces || [], cols = mData.colors || [];
@@ -1565,6 +1571,7 @@
               geo.setAttribute('color', new THREE.Float32BufferAttribute(triCol, 3));
               geo.computeVertexNormals();
               meshSurfaceObj = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ vertexColors: true, side: THREE.DoubleSide, transparent: true, opacity: 0.65 }));
+              meshSurfaceObj.visible = state.showFaces;
               scene3d.add(meshSurfaceObj);
               state.meshRev = rev;
             }
@@ -1839,7 +1846,9 @@
         const y = yRes.ok ? await yRes.json() : null;
         if (d && d.config) {
           if ($('depthSource')) $('depthSource').value = d.config.source || 'off';
-          if ($('depthStep')) $('depthStep').value = String(d.config.sample_step_px ?? 14);
+          if ($('depthStep')) $('depthStep').value = String(d.config.sample_step_px ?? 4);
+          if ($('depthFov')) $('depthFov').value = String(d.config.fov_deg ?? 70);
+          if ($('depthMaxM')) $('depthMaxM').value = String(d.config.max_depth_m ?? 50);
           if ($('depthSurfaceOnly')) $('depthSurfaceOnly').checked = d.config.surface_only !== false;
           if ($('depthDenseMesh')) $('depthDenseMesh').checked = d.config.dense_mesh !== false;
           if ($('depthPairMoveCm')) $('depthPairMoveCm').value = String(Math.round((d.config.pair_move_right_m ?? 0.12) * 100));
@@ -1856,7 +1865,9 @@
     if ($('btnApplyDepthCfg')) $('btnApplyDepthCfg').onclick = async () => {
       const dPay = {
         source: $('depthSource')?.value || 'model',
-        sample_step_px: Math.max(4, Math.min(64, parseInt($('depthStep')?.value || '12', 10) || 12)),
+        sample_step_px: Math.max(4, Math.min(64, parseInt($('depthStep')?.value || '4', 10) || 4)),
+        fov_deg: Math.max(20, Math.min(140, parseFloat($('depthFov')?.value || '70') || 70)),
+        max_depth_m: Math.max(5, Math.min(80, parseFloat($('depthMaxM')?.value || '50') || 50)),
         surface_only: $('depthSurfaceOnly')?.checked !== false,
         dense_mesh: $('depthDenseMesh')?.checked !== false,
         pair_move_right_m: Math.max(0.02, Math.min(0.5, (parseFloat($('depthPairMoveCm')?.value || '12') || 12) / 100)),
@@ -1922,7 +1933,7 @@
       $('camNavMode').value = 'pov';
       state.showCloud = true; $('btnToggleCloud').classList.add('ok'); if (cloudPointsObj) cloudPointsObj.visible = true;
       state.showFaces = true; $('btnToggleFaces').classList.add('ok'); if (meshSurfaceObj) meshSurfaceObj.visible = true;
-      refreshAnchors3d(); updatePovHud();
+      refreshAnchors3d(); refreshMapData(); updatePovHud();
       log('POV da câmera + modelo 3D rastreado ativo (cena mapeada).', 'INFO');
     };
     if ($('btnPovModel')) $('btnPovModel').onclick = povModelClick;
@@ -2871,6 +2882,8 @@
           a.click();
           URL.revokeObjectURL(url);
           log(`Mapa ESP32-S3 exportado (${data.anchors_count} APs, ${data.fingerprints_count} FPs, ${data.bytes_json} bytes).`);
+          const rb = await postApi('/api/esp32/send-bbox-refs', {});
+          if (rb.ok) log(`Vetores de bbox p/ ESP32-S3 (voo autonomo): ${rb.data.count} refs enviados (apenas [min,max] ENU, sem nuvem/malha).`, 'INFO');
         } catch {}
       };
     }

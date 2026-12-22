@@ -1,4 +1,16 @@
-# E88 GCS Pro v49 (0.8.1)
+# E88 GCS Pro v49 (0.9.0)
+
+## 0.9.0 — Melhorias validadas no KITTI: grade densa, FOV configurável, YOLOE em tiles + 29 classes, volumetria por cluster e vetores de bbox para o ESP32‑S3
+
+- **Baseline calculada pela lógica da aplicação e usada em todas as inferências** (par pseudo‑estéreo): `estimate_baseline(pose1, pose2)` a partir das poses do EKF (Kalman + fluxo óptico + barômetro) fundida com o comando; o valor derivado alimenta profundidade binocular, escala do monocular, nuvem/malha e volumetria. Sem baseline declarada do repositório.
+- **Grade densa:** `sample_step_px` padrão **4**, `max_depth_m` padrão **50**, `DenseSurfaceBuilder(voxel_m=0.06)` e aresta do binocular **1,0 m** (no KITTI: pontos 97–1086 → 879–9946, faces 44–774 → 962–14265).
+- **FOV configurável na UI** (aba FW/EKF: FOV da câmera + profundidade máx), persistido via `/api/depth/config` — no KITTI, FOV 81,4° da câmera do par levou a razão GT/pred a 0,992 (era 0,808 com 70°).
+- **YOLOE em tiles para panoramas:** imagem com proporção > 1,6 usa tiles de 512 px sobrepostos + NMS (`YoloeAnchorFinder.detect`); a 960 o ONNX exportado a 640 não detecta. No KITTI, recall de bbox 2D subiu de 5,1% (single 0,35) para 20,5% (tiles 0,25).
+- **29 classes no YOLOE** (`models/yoloe-26n-seg.onnx` + `yoloe-26n-seg.prompts.json`): as 19 anteriores + `meio-fio, parede, linha dupla de pista, linha simples de pista, janela, lixeira, banco de praça, mesa, telhado, rua` (`porta`/`muro` já existiam). No mesmo banco KITTI, das novas só `rua` foi detectada (13×); as demais ficaram em 0 a conf ≥0,25.
+- **Volumetria por cluster de profundidade** em `fix_anchors`: recorte pela mediana de norte ± máx(1,2 m, 35%) + AABB percentis 5–95 (no KITTI: erro de localização mediano 6,44 m → **0,45 m**; volume pred/GT mediano ×5,17 → ×0,30, subestimando por usar só a superfície visível).
+- **ESP32‑S3 embarcado — só vetores de bbox:** `GET /api/esp32/bbox-refs` devolve apenas `[minE,minN,minU,maxE,maxN,maxU]` (m, ENU) das âncoras com volumetria (+ meta mínima id/classe por índice), sem nuvem/malha/imagens; `POST /api/esp32/send-bbox-refs` envia `{"cmd":"anchors_bbox"}` por UDP e pela fila C3; o sync `/api/s3/sync-map` inclui `bbox_refs`. Firmware (`esp32_s3_drone_soop.ino`): `pollBboxRefsUdp()` guarda até 64 vetores em `bboxRefs[64][6]` (referência/obstáculo para voo autônomo), sem biblioteca nova.
+- **Testes:** `tests/test_v09_improvements.py` (tiles+NMS, cluster de volumetria, vetores ESP32); suíte local 55 passed (2 falhas pré‑existentes).
+- **Reversão:** estado anterior à v0.9.0 salvo na tag **`v0.8.1-base`** (= commit `0c740f2`).
 
 ## 0.8.1 — Correção da malha densa no par pseudo‑estéreo (grade do matcher × imagem original)
 
