@@ -55,7 +55,7 @@ WEB_HTML = BASE_DIR / "web" / "e88_gcs_pro.html"
 DATA_DIR = Path(os.environ.get("E88_GCS_DATA_DIR", str(BASE_DIR / "data")))
 OTA_DIR = DATA_DIR / "ota"
 
-app = FastAPI(title="E88 GCS Pro Backend", version="0.9.10")
+app = FastAPI(title="E88 GCS Pro Backend", version="0.9.11")
 
 # Token opcional de LAN: se E88_GCS_TOKEN estiver definido, mutações exigem
 # header X-GCS-Token. Sem a variável, comportamento atual (LAN confiável).
@@ -142,6 +142,10 @@ _follow_frame_idx: int = 0
 _follow_last_yolo_s: float = 0.0
 _follow_last_cmd: dict = {}
 _follow_last_cmd_s: float = 0.0
+# Snap YOLOE assíncrono do lock: o clique trava na hora (caixa por ponto); o modelo refina depois.
+_follow_snap_req: dict | None = None
+_follow_snap_busy: bool = False
+_follow_snap_state: str = "off"
 _last_depth_frame_ts: float = 0.0
 topology = TopologyBridgeManager()
 
@@ -711,19 +715,75 @@ def _decode_latest_frame():
         return None
 
 
-def _follow_detect(frame_bgr):
-    """Re-detecção YOLOE do follow: no máx 1x/s (exceto em coast longo), p/ não travar o loop."""
-    global _follow_last_yolo_s
-    now = time.monotonic()
-    if now - _follow_last_yolo_s < 1.0 and follow_tracker.coast < 8:
-        return []
-    _follow_last_yolo_s = now
-    if not yoloe_finder.config.get("enabled"):
-        return []
+def _follow_pick_det_for_point(dets, px: float, py: float):
+    """Escolhe a detecção que contém o ponto do clique (mesma regra do lock YOLOE)."""
+    best = None
+    for d in (dets or []):
+        b = d.get("bbox") or []
+        if len(b) != 4:
+            continue
+        if b[0] - 2 <= px <= b[2] + 2 and b[1] - 2 <= py <= b[3] + 2:
+            dist = math.hypot((b[0] + b[2]) / 2 - px, (b[1] + b[3]) / 2 - py)
+            if best is None or dist < best[0]:
+                best = (dist, d)
+    return best[1] if best is not None else None
+
+
+async def _follow_yolo_worker() -> None:
+    """YOLOE do follow fora do loop do ticker (o LK/Kalman não pode esperar o modelo).
+    1) Snap do lock: detecta no frame exato do lock e aplica classe/tamanho/centro quando pronto.
+    2) Re-detecção periódica: só o resíduo detecção-centro de referência (o modelo é lento e o
+       alvo anda enquanto ele roda); o ticker segue em paralelo e o tracker não engasga."""
+    global _follow_last_yolo_s, _follow_snap_req, _follow_snap_busy, _follow_snap_state
+    # pré-carrega o modelo no startup (1º detect leva ~8 s; depois fica ~0,7 s): o primeiro
+    # clique do operador já pega o YOLOE aquecido.
     try:
-        return yoloe_finder.detect(frame_bgr)
+        if yoloe_finder.config.get("enabled"):
+            await asyncio.to_thread(yoloe_finder.detect, np.zeros((32, 32, 3), np.uint8))
     except Exception:
-        return []
+        pass
+    while True:
+        await asyncio.sleep(0.1)
+        try:
+            req = _follow_snap_req
+            if req is not None:
+                _follow_snap_req = None
+                _follow_snap_busy = True
+                try:
+                    dets = await asyncio.to_thread(yoloe_finder.detect, req["frame"])
+                except Exception:
+                    dets = []
+                finally:
+                    _follow_snap_busy = False
+                if follow_tracker.generation == req["gen"]:
+                    det = _follow_pick_det_for_point(dets, req["x"], req["y"])
+                    st = follow_tracker.apply_snap(req["gen"], det) if det is not None else None
+                    if st is not None:
+                        _follow_fill_target_enu()
+                        _follow_snap_state = "ok"
+                    else:
+                        _follow_snap_state = "miss"
+                    _follow_last_yolo_s = time.monotonic()
+                continue
+            if not follow_tracker.active or not yoloe_finder.config.get("enabled"):
+                continue
+            st0 = follow_tracker.status_dict()
+            now = time.monotonic()
+            if now - _follow_last_yolo_s < 1.0 and int(st0.get("coast") or 0) < 8:
+                continue
+            img = _decode_latest_frame()
+            if img is None:
+                continue
+            gen = follow_tracker.generation
+            _follow_last_yolo_s = now
+            try:
+                dets = await asyncio.to_thread(yoloe_finder.detect, img)
+            except Exception:
+                dets = []
+            if dets and follow_tracker.generation == gen:
+                follow_tracker.apply_async_detections(gen, dets, st0)
+        except Exception:
+            _follow_snap_busy = False
 
 
 def _follow_send_rc(yaw: float, pitch: float, roll: float = 0.0, throttle: float = 0.0, force: bool = False) -> bool:
@@ -782,8 +842,8 @@ async def _follow_ticker() -> None:
             if img is None:
                 continue
             _follow_frame_idx += 1
-            detect_fn = _follow_detect if yoloe_finder.config.get("enabled") else None
-            status = follow_tracker.update(img, detect_fn=detect_fn, frame_idx=_follow_frame_idx)
+            # YOLOE fica no _follow_yolo_worker (assíncrono): aqui só o LK/Kalman rápido.
+            status = follow_tracker.update(img, frame_idx=_follow_frame_idx)
             if _follow_control_enabled:
                 _follow_control_step(status)
         except Exception:
@@ -1178,6 +1238,7 @@ async def on_startup() -> None:
     asyncio.create_task(_status_ticker())
     asyncio.create_task(_depth_ticker())
     asyncio.create_task(_follow_ticker())
+    asyncio.create_task(_follow_yolo_worker())
     host = os.getenv("E88_UDP_HOST", "0.0.0.0")
     port = int(os.getenv("E88_UDP_PORT", "8888"))
     await udp_receiver.start(host=host, port=port)
@@ -1474,25 +1535,33 @@ def _follow_fill_target_enu() -> dict | None:
 
 @app.post("/api/follow/lock")
 def api_follow_lock(req: FollowLockRequest) -> dict:
-    """Trava o objeto sob o clique (x,y em pixel da imagem da câmera): YOLOE snap + LK/Kalman."""
+    """Trava o objeto sob o clique (x,y em pixel da imagem da câmera) NA HORA: caixa por ponto
+    + LK/Kalman no frame atual. O snap YOLOE (classe/tamanho/centro) roda assíncrono no worker
+    e refina a mesma trava — o endpoint não espera o modelo (que leva ~0,6 s na 183 e faria o
+    alvo andar antes de o LK começar)."""
+    global _follow_snap_req, _follow_snap_state
     frame = _decode_latest_frame()
     if frame is None:
         raise HTTPException(status_code=422, detail="Sem frame da câmera (UDP/RTSP): não dá para travar o alvo.")
-    dets = []
-    if yoloe_finder.config.get("enabled"):
-        try:
-            dets = yoloe_finder.detect(frame)
-        except Exception:
-            dets = []
-    status = follow_tracker.lock(frame, (req.x, req.y), dets)
+    status = follow_tracker.lock(frame, (req.x, req.y), [])
     _follow_fill_target_enu()
-    return {"ok": True, **follow_tracker.status_dict(), "package": follow_tracker.package()}
+    if yoloe_finder.config.get("enabled"):
+        _follow_snap_req = {"gen": follow_tracker.generation, "frame": frame,
+                            "x": float(req.x), "y": float(req.y)}
+        _follow_snap_state = "pending"
+    else:
+        _follow_snap_req = None
+        _follow_snap_state = "off"
+    return {"ok": True, **follow_tracker.status_dict(), "package": follow_tracker.package(),
+            "snap_pending": _follow_snap_state == "pending", "snap_state": _follow_snap_state}
 
 
 @app.post("/api/follow/release")
 def api_follow_release() -> dict:
-    global _follow_control_enabled
+    global _follow_control_enabled, _follow_snap_req, _follow_snap_state
     was = _follow_control_enabled
+    _follow_snap_req = None
+    _follow_snap_state = "off"
     status = follow_tracker.release()
     _follow_control_enabled = False
     if was:
@@ -1503,6 +1572,8 @@ def api_follow_release() -> dict:
 @app.get("/api/follow/status")
 def api_follow_status() -> dict:
     return {"ok": True, **follow_tracker.status_dict(),
+            "snap_pending": bool(_follow_snap_req is not None or _follow_snap_busy),
+            "snap_state": _follow_snap_state,
             "control_enabled": bool(_follow_control_enabled), "last_cmd": dict(_follow_last_cmd)}
 
 

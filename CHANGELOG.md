@@ -1,5 +1,11 @@
 # Changelog — E88 GCS Pro
 
+## 0.9.11 (2026-12-22)
+
+- **Follow: lock imediato + snap YOLOE assíncrono (corrige o 500 no clique).** O `/api/follow/lock` volta a 200 em ~70 ms: trava na hora pelo ponto (caixa 150×110) no frame atual e o YOLOE roda em worker assíncrono (`_follow_yolo_worker`), refinando classe/tamanho e recentralizando pelo offset detecção-centro do lock (por geração de trava; snap de trava antiga é descartado). Antes o endpoint esperava o YOLOE (~0,7 s; ~8 s no 1º uso) e ainda quebrava com `ValueError` ao fazer `array or frame` (truth value de numpy).
+- **Re-detecção periódica fora do ticker:** o YOLOE não bloqueia mais o loop LK/Kalman; o ticker só roda o tracker rápido e o worker aplica o resíduo (detecção − centro de referência do frame capturado) quando o modelo termina. O tracker continua seguindo durante a inferência (antes cada detecção congelava o loop e jogava em COAST).
+- **LK em JPEG:** limite do erro fotométrico do LK subiu de 3,0 para 12,0 — em JPEG q≤78 o erro fica ~4–9 mesmo com movimento correto (o limite antigo rejeitava 94–99% dos pontos e o follow caía em COAST no primeiro frame). Medido no simulador UDP (alvo 190×110 a 2,2 px/frame, 12,5 fps): lock 71–122 ms, snap `predio` em ~0,6 s, 97% dos quadros em TRACKING, erro médio 1,7 px (máx 6,2 px), atração coast durante o oclusor e retomada.
+
 ## 0.9.10 (2026-12-22)
 
 - Remove o pacote experimental "melhorias" e o toggle do follow (checkbox, POST /api/follow/config, LK em grade/inliers guiados, Kalman com aceleração, template no coast): como o modo clássico venceu no bench de oclusão (0.9.9), o tracker fica único — cantos + mediana + Kalman CV + re-detecção YOLOE. Ficam as guardas anti-perda da 0.9.9 (IoU>=0,20 no lock por ponto, caixa de ponto 150x110).

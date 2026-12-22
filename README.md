@@ -1,4 +1,9 @@
-# E88 GCS Pro v49 (0.9.10)
+# E88 GCS Pro v49 (0.9.11)
+
+## 0.9.11 — Follow: lock imediato, snap YOLOE assíncrono e LK em JPEG
+
+- `/api/follow/lock` responde na hora (~70 ms): caixa por ponto + LK/Kalman no frame atual; o snap YOLOE (classe/tamanho/centro, via offset do clique) roda no worker `_follow_yolo_worker` e a re-detecção periódica não bloqueia mais o ticker.
+- Corrige o `ValueError` (`array or frame`) que dava HTTP 500 no lock e o limite de erro do LK (3,0 → 12,0) que rejeitava JPEG e caía em COAST. Medido no simulador UDP: 97% TRACKING, erro médio 1,7 px.
 
 ## 0.9.10 — Follow clássico único (sem toggle de melhorias)
 

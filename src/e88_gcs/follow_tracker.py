@@ -62,6 +62,7 @@ class FollowTracker:
 
     def reset(self) -> None:
         with self._lock:
+            self._gen: int = getattr(self, "_gen", 0) + 1
             self.state: str = "IDLE"  # IDLE | TRACKING | COAST | LOST
             self.bbox: list[float] | None = None
             self.class_name: str | None = None
@@ -78,10 +79,19 @@ class FollowTracker:
             self._last_err_px: float | None = None
             self._prev_gray = None
             self._frame_idx = 0
+            # centro da caixa no lock: referência para o snap YOLOE assíncrono (offset alvo-clique)
+            self._snap_ref: tuple[float, float] | None = None
+            self._snap_done: bool = False
 
     @property
     def active(self) -> bool:
         return self.state != "IDLE"
+
+    @property
+    def generation(self) -> int:
+        """Troca a cada lock/release: descarta resultados YOLOE de uma trava antiga."""
+        with self._lock:
+            return int(self._gen)
 
     # ---------- lock ----------
     def _seed_points(self, gray, box):
@@ -126,6 +136,7 @@ class FollowTracker:
             cx = (self.bbox[0] + self.bbox[2]) / 2
             cy = (self.bbox[1] + self.bbox[3]) / 2
             self.kf = Kalman2D(cx, cy)
+            self._snap_ref = (float(cx), float(cy))
             gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
             self._prev_gray = gray
             self._frame_idx = 0
@@ -229,29 +240,8 @@ class FollowTracker:
                     dets = detect_fn(frame_bgr) or []
                 except Exception:
                     dets = []
-                gate = min(320.0, 100.0 + self.coast * 10.0)
-                best = None
-                for d in dets:
-                    if self.class_name and self.class_name != "ponto" and str(d.get("class_name")) != self.class_name:
-                        continue
-                    b = d.get("bbox") or []
-                    if len(b) != 4:
-                        continue
-                    dcx, dcy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
-                    dist = math.hypot(dcx - cx, dcy - cy)
-                    if self.class_name == "ponto":
-                        # lock por ponto: qualquer classe vale, mas exige sobreposição com a
-                        # caixa prevista (senão uma detecção vizinha sequestra a trava)
-                        ix1, iy1 = max(b[0], cx - bw / 2), max(b[1], cy - bh / 2)
-                        ix2, iy2 = min(b[2], cx + bw / 2), min(b[3], cy + bh / 2)
-                        inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
-                        union = bw * bh + max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1]) - inter
-                        if union <= 0 or inter / union < 0.20:
-                            continue
-                    if dist < gate and (best is None or dist < best[0]):
-                        best = (dist, d)
-                if best is not None:
-                    d = best[1]
+                d = self._select_detection(dets, cx, cy, bw, bh, self.coast, self.class_name)
+                if d is not None:
                     b = d["bbox"]
                     self.kf.update([(b[0] + b[2]) / 2, (b[1] + b[3]) / 2], r_var=16.0)
                     cx, cy = float(self.kf.x[0]), float(self.kf.x[1])
@@ -275,6 +265,110 @@ class FollowTracker:
             self._prev_gray = gray
             return self._status_locked()
 
+    def _select_detection(self, dets, cx: float, cy: float, bw: float, bh: float,
+                          coast: int, class_name: str | None):
+        """Escolhe a detecção mais próxima da caixa prevista dentro do gate (alarga no coast).
+        Lock por 'ponto' exige IoU>=0,20 com a caixa prevista (detecção vizinha não sequestra)."""
+        gate = min(320.0, 100.0 + coast * 10.0)
+        best = None
+        for d in (dets or []):
+            if class_name and class_name != "ponto" and str(d.get("class_name")) != class_name:
+                continue
+            b = d.get("bbox") or []
+            if len(b) != 4:
+                continue
+            dcx, dcy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
+            dist = math.hypot(dcx - cx, dcy - cy)
+            if class_name == "ponto":
+                ix1, iy1 = max(b[0], cx - bw / 2), max(b[1], cy - bh / 2)
+                ix2, iy2 = min(b[2], cx + bw / 2), min(b[3], cy + bh / 2)
+                inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+                union = bw * bh + max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1]) - inter
+                if union <= 0 or inter / union < 0.20:
+                    continue
+            if dist < gate and (best is None or dist < best[0]):
+                best = (dist, d)
+        return best[1] if best is not None else None
+
+    def apply_snap(self, gen: int, det: dict) -> dict | None:
+        """Snap YOLOE assíncrono do lock: classe + tamanho reais, centro corrigido pelo offset
+        detecção-centro do lock (feito no frame do lock, enquanto o tracker já seguiu o alvo).
+        Só aplica se a trava ainda é a mesma (gen). Não mexe nos pontos LK se não houver como
+        re-semear com segurança; o alvo e o centro do Kalman passam a ser os do YOLOE."""
+        with self._lock:
+            if not self.active or gen != self._gen or self._snap_done or self.bbox is None:
+                return None
+            b = det.get("bbox") or []
+            if len(b) != 4 or self._snap_ref is None or self.kf is None:
+                return None
+            dw = float(b[2]) - float(b[0])
+            dh = float(b[3]) - float(b[1])
+            if dw < 4.0 or dh < 4.0:
+                return None
+            dcx, dcy = (float(b[0]) + float(b[2])) / 2, (float(b[1]) + float(b[3])) / 2
+            offx, offy = dcx - self._snap_ref[0], dcy - self._snap_ref[1]
+            cx, cy = float(self.kf.x[0]) + offx, float(self.kf.x[1]) + offy
+            if self.frame_size:
+                w, h = self.frame_size
+                dw = min(dw, float(w))
+                dh = min(dh, float(h))
+                cx = min(max(cx, dw / 2), max(dw / 2, w - dw / 2))
+                cy = min(max(cy, dh / 2), max(dh / 2, h - dh / 2))
+            self.kf.x[0], self.kf.x[1] = cx, cy
+            self.bbox = [cx - dw / 2, cy - dh / 2, cx + dw / 2, cy + dh / 2]
+            self.lock_size = (dw, dh)
+            self.class_name = str(det.get("class_name") or "objeto")
+            if det.get("confidence") is not None:
+                self.confidence = float(det["confidence"])
+            self._snap_done = True
+            if self._prev_gray is not None and self.state == "TRACKING":
+                np_ = self._seed_points(self._prev_gray, self.bbox)
+                if np_ is not None and len(np_) >= 4:
+                    self.pts = np_
+            return self._status_locked()
+
+    def apply_async_detections(self, gen: int, dets, ref: dict) -> dict | None:
+        """Re-detecção YOLOE fora do loop do ticker (não bloqueia o LK enquanto o modelo roda).
+        `ref` é o status no instante em que o frame foi capturado para a detecção: o centro
+        atual pode ter andado; aplica-se só o resíduo (detecção - centro de referência)."""
+        with self._lock:
+            if not self.active or gen != self._gen or self.bbox is None or self.kf is None or not ref:
+                return None
+            rc = ref.get("center") or []
+            rs = ref.get("size_px") or []
+            if len(rc) != 2 or len(rs) != 2:
+                return None
+            d = self._select_detection(dets, float(rc[0]), float(rc[1]), float(rs[0]), float(rs[1]),
+                                       int(ref.get("coast") or 0), self.class_name)
+            if d is None:
+                return None
+            b = d.get("bbox") or []
+            if len(b) != 4:
+                return None
+            dcx, dcy = (float(b[0]) + float(b[2])) / 2, (float(b[1]) + float(b[3])) / 2
+            ox, oy = dcx - float(rc[0]), dcy - float(rc[1])
+            cx, cy = float(self.kf.x[0]) + ox, float(self.kf.x[1]) + oy
+            dw, dh = float(b[2]) - float(b[0]), float(b[3]) - float(b[1])
+            bw, bh = float(rs[0]), float(rs[1])
+            self.kf.update([cx, cy], r_var=16.0)
+            cx, cy = float(self.kf.x[0]), float(self.kf.x[1])
+            bw = 0.5 * bw + 0.5 * dw
+            bh = 0.5 * bh + 0.5 * dh
+            if d.get("confidence") is not None:
+                self.confidence = float(d["confidence"])
+            self.coast = 0
+            self.state = "TRACKING"
+            if self._prev_gray is not None:
+                np_ = self._seed_points(self._prev_gray, [cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2])
+                if np_ is not None and len(np_) >= 4:
+                    self.pts = np_
+            if self.frame_size:
+                w, h = self.frame_size
+                cx = min(max(cx, 0.0), float(w))
+                cy = min(max(cy, 0.0), float(h))
+            self.bbox = [cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2]
+            return self._status_locked()
+
     def _lk_measure(self, prev_gray, gray):
         """Retorna (centro_medido, saudavel, novos_pontos, escala, qualidade 0..1)."""
         if self.pts is None or prev_gray is None or prev_gray.shape != gray.shape:
@@ -289,7 +383,9 @@ class FollowTracker:
         p0 = self.pts.reshape(-1, 2)
         p1 = nxt.reshape(-1, 2)
         fb = np.linalg.norm(p0 - back.reshape(-1, 2), axis=1)
-        good = (status.reshape(-1) == 1) & (st2.reshape(-1) == 1) & (fb < 1.5) & (err.reshape(-1) < 3.0)
+        # err e o erro fotometrico do patch LK: em JPEG (q<=78) fica ~4-9 mesmo com movimento
+        # correto; o limite antigo (3.0) rejeitava quase todos os pontos e jogava em COAST.
+        good = (status.reshape(-1) == 1) & (st2.reshape(-1) == 1) & (fb < 1.5) & (err.reshape(-1) < 12.0)
         if int(good.sum()) < 6 or float(good.mean()) < 0.4:
             return None, False, None, 1.0, 0.0
         gp0, gp1 = p0[good], p1[good]
