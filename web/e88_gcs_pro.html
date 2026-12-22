@@ -988,6 +988,13 @@
       { id: 'flip', label: 'Flip' },
       { id: 'altitude_toggle', label: 'Altitude hold' },
       { id: 'stop_flight', label: 'Stop flight' },
+      { id: 'trim_pitch_fwd', label: 'Trim ▲ (frente)' },
+      { id: 'trim_pitch_back', label: 'Trim ▼ (trás)' },
+      { id: 'trim_roll_left', label: 'Trim roll ◀' },
+      { id: 'trim_roll_right', label: 'Trim roll ▶' },
+      { id: 'trim_yaw_left', label: 'Trim yaw ↺' },
+      { id: 'trim_yaw_right', label: 'Trim yaw ↻' },
+      { id: 'trim_reset', label: 'Trim reset (zerar)' },
     ];
     const E88_DEFAULTS = {
       throttle_up: { key: 'KeyW', gp: 'axis:1-' }, throttle_down: { key: 'KeyS', gp: 'axis:1+' },
@@ -1000,6 +1007,10 @@
       calibrate_gyro: { key: 'KeyG', gp: 'btn:8' }, headless_toggle: { key: 'KeyH', gp: 'btn:4' },
       camera_toggle: { key: 'KeyC', gp: 'btn:6' }, flip: { key: 'KeyF', gp: 'btn:5' },
       altitude_toggle: { key: 'KeyT', gp: 'btn:12' }, stop_flight: { key: 'KeyX', gp: 'btn:7' },
+      trim_pitch_fwd: { key: 'PageUp', gp: '' }, trim_pitch_back: { key: 'PageDown', gp: '' },
+      trim_roll_left: { key: 'Insert', gp: '' }, trim_roll_right: { key: 'Delete', gp: '' },
+      trim_yaw_left: { key: 'Home', gp: '' }, trim_yaw_right: { key: 'End', gp: '' },
+      trim_reset: { key: 'Backspace', gp: '' },
     };
     const E88_GP_NAMES = { 0: '✕', 1: '○', 2: '□', 3: '△', 4: 'L1', 5: 'R1', 6: 'L2', 7: 'R2', 8: 'Sel', 9: 'Start', 12: 'D↑', 13: 'D↓', 14: 'D←', 15: 'D→' };
     let e88Bindings = {};
@@ -1129,6 +1140,12 @@
       const gp = $('boxE88') ? $('boxE88').querySelector('.panel-grip') : null;
       if (!window.__e88RemoteActive) { e88ReleasePointers(); e88KeysDown.clear(); }
     };
+    function e88RenderTrim(trim) {
+      const t = trim || {};
+      const f = v => Number(v || 0).toFixed(2);
+      const el = $('e88TrimOut');
+      if (el) el.innerHTML = `<div class="k">Trim</div><div class="v">P:${f(t.pitch)} R:${f(t.roll)} Y:${f(t.yaw)} T:${f(t.throttle)}</div>`;
+    }
     async function e88Action(action) {
       const nativeAction = (name) => postApi('/api/e88/native/action', { action: name });
       let r = null;
@@ -1140,6 +1157,13 @@
       else if (action === 'emergency_stop') r = await postApi('/api/emergency_stop', {});
       else if (action === 'calibrate_gyro') r = e88LinkInfo.enabled ? await nativeAction('calibrate_gyro') : await postApi('/api/calibration/gyro', {});
       else if (action === 'stop_flight') r = e88LinkInfo.enabled ? await nativeAction('stop_flight') : await postApi('/api/motor/stop_all', {});
+      else if (action === 'trim_pitch_fwd') r = await postApi('/api/trim', { pitch: 0.02 });
+      else if (action === 'trim_pitch_back') r = await postApi('/api/trim', { pitch: -0.02 });
+      else if (action === 'trim_roll_left') r = await postApi('/api/trim', { roll: -0.02 });
+      else if (action === 'trim_roll_right') r = await postApi('/api/trim', { roll: 0.02 });
+      else if (action === 'trim_yaw_left') r = await postApi('/api/trim', { yaw: -0.02 });
+      else if (action === 'trim_yaw_right') r = await postApi('/api/trim', { yaw: 0.02 });
+      else if (action === 'trim_reset') r = await postApi('/api/trim', { reset: true });
       else {
         if (!e88LinkInfo.enabled) {
           e88SetSend(`Ligue o link E88 (nativo) para usar ${action}`);
@@ -1154,6 +1178,7 @@
       }
       const ok = !!(r && r.ok);
       const d = (r && r.data) || {};
+      if (d.trim) e88RenderTrim(d.trim);
       const detail = ok ? (d.native && d.native.ok === false ? `nativo: ${d.native.error}` : (d.action || d.cmd || action)) : (d.detail || d.error || `HTTP ${r ? r.status : '?'}`);
       e88SetSend(`${ok ? 'ok' : 'falha'}: ${action}${ok ? '' : ' ' + detail}`);
       if (typeof log === 'function') log(`E88 ${action}: ${ok ? 'ok' : 'falha ' + detail}`, ok ? 'INFO' : 'WARN');
@@ -1271,6 +1296,7 @@
         }
         if ($('e88LinkLed')) $('e88LinkLed').classList.toggle('on', e88LinkInfo.enabled);
         if ($('e88CtrlState')) $('e88CtrlState').textContent = e88LinkInfo.enabled ? 'LINK ON' : 'LINK OFF';
+        e88RenderTrim(s.trim);
         e88RenderActions();
       } catch {}
     }
@@ -1381,6 +1407,10 @@
       bindQuick('e88QuickCamera', 'camera_toggle'); bindQuick('e88QuickHeadless', 'headless_toggle');
       bindQuick('e88QuickAlt', 'altitude_toggle'); bindQuick('e88QuickFlip', 'flip');
       bindQuick('e88QuickStop', 'stop_flight');
+      bindQuick('e88TrimPitchFwd', 'trim_pitch_fwd'); bindQuick('e88TrimPitchBack', 'trim_pitch_back');
+      bindQuick('e88TrimRollL', 'trim_roll_left'); bindQuick('e88TrimRollR', 'trim_roll_right');
+      bindQuick('e88TrimYawL', 'trim_yaw_left'); bindQuick('e88TrimYawR', 'trim_yaw_right');
+      bindQuick('e88TrimReset', 'trim_reset');
       if ($('e88SaveNow')) $('e88SaveNow').onclick = async () => { await e88SaveBindings(); };
       if ($('btnOpenE88Remote')) $('btnOpenE88Remote').onclick = () => {
         const p = $('boxE88');
@@ -3968,6 +3998,16 @@
             <button id="e88QuickStop" title="Stop flight">Stop flight</button>
             <button id="e88TestNeutral" title="Soltar stick (neutro)">Neutro</button>
           </div>
+          <div class="e88-mini-row" style="margin-top:6px;grid-template-columns:repeat(4,1fr)" title="Trim: desloca o neutro dos eixos (como o trim do controle físico)">
+            <button id="e88TrimPitchFwd" title="Trim para frente (pitch +)">Trim ▲ Frente</button>
+            <button id="e88TrimPitchBack" title="Trim para trás (pitch -)">Trim ▼ Trás</button>
+            <button id="e88TrimRollL" title="Trim roll esquerda">Trim ◀</button>
+            <button id="e88TrimRollR" title="Trim roll direita">Trim ▶</button>
+            <button id="e88TrimYawL" title="Trim yaw esquerda">Trim ↺</button>
+            <button id="e88TrimYawR" title="Trim yaw direita">Trim ↻</button>
+            <button id="e88TrimReset" title="Zerar trim">Trim reset</button>
+          </div>
+          <div id="e88TrimOut" class="kv"><div class="k">Trim</div><div class="v">P:0.00 R:0.00 Y:0.00 T:0.00</div></div>
         </div>
         <div id="e88StickOut" class="kv"><div class="k">Stick</div><div class="v">T:0.00 Y:0.00 P:0.00 R:0.00</div></div>
         <div class="kv"><div class="k">Envio</div><div id="e88SendStatus" class="v">aguardando</div></div>

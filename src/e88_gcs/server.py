@@ -57,7 +57,7 @@ WEB_HTML = BASE_DIR / "web" / "e88_gcs_pro.html"
 DATA_DIR = Path(os.environ.get("E88_GCS_DATA_DIR", str(BASE_DIR / "data")))
 OTA_DIR = DATA_DIR / "ota"
 
-app = FastAPI(title="E88 GCS Pro Backend", version="0.9.21")
+app = FastAPI(title="E88 GCS Pro Backend", version="0.9.22")
 
 # Token opcional de LAN: se E88_GCS_TOKEN estiver definido, mutações exigem
 # header X-GCS-Token. Sem a variável, comportamento atual (LAN confiável).
@@ -236,6 +236,7 @@ if isinstance(_saved_ps2, dict):
 _saved_trim = db.get_kv("trim")
 if isinstance(_saved_trim, dict):
     controller.trim = _saved_trim
+    e88_native.set_trim(_saved_trim)
 _saved_mode = db.get_kv("soop_flight_mode")
 if _saved_mode in ("BASE_FUSION", "ESP32_SOOP_IMU", "SOOP_ONLY"):
     wifi_soop.flight_mode = _saved_mode  # type: ignore[assignment]
@@ -2277,6 +2278,11 @@ def api_drone_pair(payload: dict | None = None) -> dict:
     return {"ok": True, "paired": True, "config": cfg}
 
 
+@app.get("/api/trim")
+def api_trim_get() -> dict:
+    return {"ok": True, "trim": controller.trim, "native_trim": e88_native.status().get("trim")}
+
+
 @app.post("/api/trim")
 def api_trim(payload: dict) -> dict:
     import json
@@ -2295,7 +2301,8 @@ def api_trim(payload: dict) -> dict:
     trim_path.parent.mkdir(parents=True, exist_ok=True)
     trim_path.write_text(json.dumps(cur, indent=2), encoding="utf-8")
     udp_receiver.send_to_drone({"cmd": "trim", "trim": cur})
-    return {"ok": True, "trim": cur}
+    native_trim = e88_native.set_trim(cur)  # desloca o neutro dos frames E88 nativos
+    return {"ok": True, "trim": cur, "native_trim": native_trim}
 
 
 @app.post("/api/motor/start_all")

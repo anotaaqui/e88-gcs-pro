@@ -1,4 +1,10 @@
-# E88 GCS Pro v49 (0.9.21)
+# E88 GCS Pro v49 (0.9.22)
+
+## 0.9.22 — Trim no controle virtual (frente/trás, roll, yaw, reset) aplicado aos frames E88
+
+- Botões de **Trim** no controle virtual: **Trim ▲ Frente**, **Trim ▼ Trás**, Trim ◀/▶ (roll), Trim ↺/↻ (yaw) e **Trim reset**, com leitura `Trim P/R/Y/T` ao lado. Cada clique ajusta ±0,02 (como o trim do controle físico).
+- O trim deixou de ser só API: `E88NativeLink` aplica o trim ao **neutro dos frames nativos** (soma nos eixos antes de converter para byte; clamp ±1), então o drone compensa deriva/anda levemente na direção do trim. Persistido no banco (`trim`) e reaplicado no boot; `GET /api/trim` e `POST /api/trim` devolvem `trim` e `native_trim`.
+- Trim também mapeável no teclado/gamepad na janela de configuração (padrão: PageUp/PageDown frente/trás, Insert/Delete roll, Home/End yaw, Backspace reset).
 
 ## 0.9.21 — Conectar em 1 clique no bridge C3 (selecionar rede → Conectar → link E88 automático)
 

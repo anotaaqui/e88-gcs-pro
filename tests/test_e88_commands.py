@@ -184,6 +184,30 @@ def test_c3_bridge_config_requires_serial():
         assert r.status_code == 409
 
 
+def test_trim_endpoint_and_native_neutral_offset():
+    from e88_gcs.e88_native import E88NativeLink
+    link = E88NativeLink()
+    sent = []
+    link.set_tx_callback(lambda payload, port: sent.append(bytes(payload)) or True)
+    link.configure(enabled=True, profile="e88pro_7099_legacy9", host="192.168.1.1", port=7099,
+                   allow_flight_commands=True, transport="c3", rate_hz=25)
+    tr = link.set_trim({"pitch": 0.25})
+    assert tr["pitch"] == 0.25
+    time.sleep(0.12)
+    link.shutdown()
+    frames = [f for f in sent if len(f) == 9 and f[0] == 0x03 and f[1] == 0x66]
+    assert frames and any(f[3] > 0x80 for f in frames)  # neutro (pitch) deslocado para frente
+    link.set_trim(reset=True)
+    assert link.set_trim()["pitch"] == 0.0
+    with TestClient(app) as client:
+        r = client.post("/api/trim", json={"pitch": 0.02}).json()
+        assert r["ok"] and r["trim"]["pitch"] == 0.02 and r["native_trim"]["pitch"] == 0.02
+        g = client.get("/api/trim").json()
+        assert g["trim"]["pitch"] == 0.02
+        z = client.post("/api/trim", json={"reset": True}).json()
+        assert z["trim"]["pitch"] == 0.0 and z["native_trim"]["pitch"] == 0.0
+
+
 def test_remote_bindings_persist_in_db():
     with TestClient(app) as client:
         saved = client.post("/api/e88/remote/bindings", json={"bindings": {

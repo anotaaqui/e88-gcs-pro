@@ -1,5 +1,9 @@
 # Changelog — E88 GCS Pro
 
+## 0.9.22 (2026-12-22)
+
+- Trim no controle virtual E88 (botoes frente/tras/roll/yaw/reset + leitura P/R/Y/T); trim aplicado ao neutro dos frames nativos (E88NativeLink._trim), persistido no banco, GET/POST /api/trim devolvem trim e native_trim; mapeavel no teclado/gamepad.
+
 ## 0.9.21 (2026-12-22)
 
 - Fluxo Conectar em 1 clique: selecionar rede do C3 -> Conectar -> serial COM6 automatica -> bridge_config -> aguarda CONECTADO -> liga link E88 automaticamente com transporte c3; scan automatico ao abrir config se lista vazia.

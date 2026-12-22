@@ -242,6 +242,7 @@ class E88NativeLink:
         }
         self.tx_callback = None  # usado no transporte "c3": envia o datagrama pelo USB do C3
         self._axes = {"roll": 0.0, "pitch": 0.0, "throttle": 0.0, "yaw": 0.0}
+        self._trim = {"roll": 0.0, "pitch": 0.0, "throttle": 0.0, "yaw": 0.0}
         self._last_rc_ts = 0.0
         self._pending: dict[str, Any] | None = None
         self._pending_until = 0.0
@@ -350,6 +351,18 @@ class E88NativeLink:
         with self._lock:
             self._stop_locked()
             self.config["enabled"] = False
+
+    # ---------- trim ----------
+    def set_trim(self, trim: dict[str, Any] | None = None, reset: bool = False) -> dict[str, Any]:
+        """Trim dos eixos (desloca o neutro dos frames, como o trim do controle)."""
+        with self._lock:
+            if reset or trim is None:
+                self._trim = {"roll": 0.0, "pitch": 0.0, "throttle": 0.0, "yaw": 0.0}
+            else:
+                for k in ("roll", "pitch", "throttle", "yaw"):
+                    if k in trim and trim[k] is not None:
+                        self._trim[k] = max(-1.0, min(1.0, float(trim[k])))
+            return dict(self._trim)
 
     # ---------- commands ----------
     def set_rc(self, roll: float, pitch: float, throttle: float, yaw: float) -> dict[str, Any]:
@@ -492,6 +505,8 @@ class E88NativeLink:
         age = now - self._last_rc_ts
         live = (not deadman) or (self._last_rc_ts > 0 and age <= float(cfg.get("deadman_timeout_ms", 300)) / 1000.0)
         ax = self._axes if live else {"roll": 0.0, "pitch": 0.0, "throttle": 0.0, "yaw": 0.0}
+        tr = self._trim
+        ax = {k: max(-1.0, min(1.0, float(ax[k]) + float(tr.get(k, 0.0)))) for k in ax}
         axes = Axes(roll=_axis_to_byte(ax["roll"], defl),
                     pitch=_axis_to_byte(ax["pitch"], defl),
                     throttle=_axis_to_byte(ax["throttle"], 127, throttle=True),
@@ -586,6 +601,7 @@ class E88NativeLink:
                 "socket_port": self._sock.getsockname()[1] if self._sock is not None else None,
                 "stats": dict(self._stats),
                 "telemetry": dict(self._telemetry),
+                "trim": dict(self._trim),
                 "actions": [a for a in ("takeoff", "land", "emergency_stop", "flip", "headless_on",
                                          "headless_off", "return_home", "calibrate_gyro",
                                          "camera_front", "camera_bottom", "stop_flight",
