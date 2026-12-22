@@ -398,6 +398,12 @@
           <button id="modeRoute" class="primary">Missão</button>
           <button id="modeRtl" class="warn">RTL</button>
         </div>
+        <div class="grid2" title="Ciclo de voo: ARM → Decolar → Pairar → Pousar; Emergência corta motores">
+          <button id="btnTakeoff" class="ok">Decolar</button>
+          <button id="btnHover" class="primary">Pairar</button>
+          <button id="btnLand" class="warn">Pousar</button>
+          <button id="btnEmergency" class="err">Emergência</button>
+        </div>
         <div class="grid3">
           <input id="manualLat" name="e88_origin_lat" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" value="" placeholder="Lat (ex: -23.0555)" />
           <input id="manualLon" name="e88_origin_lon" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" value="" placeholder="Lon (ex: -43.5582)" />
@@ -1379,6 +1385,10 @@
     $('modeFree').onclick = async () => { state.flightMode = 'IDLE'; cmdLog(await postApi('/api/mode', { mode: 'IDLE' }), 'Modo Livre'); };
     $('modeRoute').onclick = async () => { state.flightMode = 'ROUTE'; cmdLog(await postApi('/api/mode', { mode: 'ROUTE' }), 'Modo Missão'); };
     $('modeRtl').onclick = async () => { state.flightMode = 'RTL'; cmdLog(await postApi('/api/mode', { mode: 'RTL' }), 'RTL'); };
+    if ($('btnTakeoff')) $('btnTakeoff').onclick = async () => { cmdLog(await postApi('/api/takeoff', { alt_m: 1.5 }), 'Decolar'); };
+    if ($('btnHover')) $('btnHover').onclick = async () => { cmdLog(await postApi('/api/hover', {}), 'Pairar'); };
+    if ($('btnLand')) $('btnLand').onclick = async () => { cmdLog(await postApi('/api/land', {}), 'Pousar'); };
+    if ($('btnEmergency')) $('btnEmergency').onclick = async () => { cmdLog(await postApi('/api/emergency_stop', {}), 'EMERGÊNCIA'); };
 
     // Cloud & Faces toggles
     $('btnToggleCloud').onclick = () => {
@@ -2191,6 +2201,10 @@
       { id: 'mode_free', label: 'Modo Voo Livre (IDLE)' },
       { id: 'mode_route', label: 'Modo Missão (ROUTE)' },
       { id: 'mode_rtl', label: 'Modo RTL (Retorno)' },
+      { id: 'takeoff_hover', label: 'Decolar' },
+      { id: 'hover_now', label: 'Pairar (Hover)' },
+      { id: 'land_now', label: 'Pousar' },
+      { id: 'emergency_stop', label: 'Parada de Emergência' },
       { id: 'mission_start', label: 'Iniciar Missão' },
       { id: 'mission_abort', label: 'Abortar Missão' },
       { id: 'loop_closure', label: 'Otimizar mapa 3D (loop closure)' },
@@ -2490,8 +2504,10 @@
       else if (actId === 'drone_pair') postApi('/api/drone/pair', { port: Number($('udpPort')?.value || 8888) });
       else if (actId === 'drone_connect') { if ($('btnConnect')) $('btnConnect').click(); }
       else if (actId === 'drone_disconnect') { if ($('btnDisconnect')) $('btnDisconnect').click(); }
-      else if (actId === 'takeoff_hover') postApi('/api/mode', { mode: 'HOVER' });
-      else if (actId === 'land_now') postApi('/api/mode', { mode: 'LAND' });
+      else if (actId === 'takeoff_hover') postApi('/api/takeoff', { alt_m: 1.5 });
+      else if (actId === 'hover_now') postApi('/api/hover', {});
+      else if (actId === 'land_now') postApi('/api/land', {});
+      else if (actId === 'emergency_stop') postApi('/api/emergency_stop', {});
       else if (actId === 'trim_roll_plus') postApi('/api/trim', { roll: 0.02 });
       else if (actId === 'trim_roll_minus') postApi('/api/trim', { roll: -0.02 });
       else if (actId === 'trim_pitch_plus') postApi('/api/trim', { pitch: 0.02 });

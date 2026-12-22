@@ -40,6 +40,7 @@ from .place_recognition import PlaceGallery
 from .depth_sources import DenseSurfaceBuilder, DepthPipeline, prune_interior_points
 from .yoloe_anchors import YoloeAnchorFinder
 from .follow_tracker import FollowTracker
+from .e88_native import E88NativeLink, PROFILE_SPECS as E88_NATIVE_PROFILES
 from .pair_depth import (
     PairStereoMatcher,
     calibrate_mono_scale,
@@ -55,7 +56,7 @@ WEB_HTML = BASE_DIR / "web" / "e88_gcs_pro.html"
 DATA_DIR = Path(os.environ.get("E88_GCS_DATA_DIR", str(BASE_DIR / "data")))
 OTA_DIR = DATA_DIR / "ota"
 
-app = FastAPI(title="E88 GCS Pro Backend", version="0.9.13")
+app = FastAPI(title="E88 GCS Pro Backend", version="0.9.14")
 
 # Token opcional de LAN: se E88_GCS_TOKEN estiver definido, mutações exigem
 # header X-GCS-Token. Sem a variável, comportamento atual (LAN confiável).
@@ -166,6 +167,9 @@ def _on_c3_serial_packet(pkt: dict[str, Any]) -> None:
             )
 
 c3_serial = Esp32C3SerialBridge(on_packet=_on_c3_serial_packet)
+# Link UDP nativo E88 (frames binarios legacy9/gl21/wifi8): desligado ate o operador
+# selecionar o perfil confirmado e habilitar (allow_flight_commands explicito).
+e88_native = E88NativeLink()
 
 # Hydrate state from SQLite on startup
 for _w in db.list_wifi_anchors():
@@ -231,6 +235,15 @@ if isinstance(_saved_loc, dict) and "lat" in _saved_loc and "lon" in _saved_loc:
         bool(_saved_loc.get("lock_gps", True)),
     )
     controller.dynamic_dirty = False
+try:
+    _saved_native = db.get_kv("e88_native_config")
+    if isinstance(_saved_native, dict) and _saved_native:
+        # Perfil/host persistidos; o enable nunca sobe sozinho apos restart (seguranca).
+        _native_kw = {k: v for k, v in _saved_native.items() if k != "enabled"}
+        _native_kw["enabled"] = False
+        e88_native.configure(**_native_kw)
+except Exception:
+    pass
 
 ws_clients: set[WebSocket] = set()
 
@@ -1252,6 +1265,10 @@ async def on_shutdown() -> None:
         video_source.stop()
     except Exception:
         pass
+    try:
+        e88_native.shutdown()
+    except Exception:
+        pass
     await udp_receiver.stop()
 
 
@@ -1500,6 +1517,223 @@ def api_arm(req: ArmRequest) -> dict:
 def api_mode(req: ModeRequest) -> dict:
     sent = udp_receiver.send_to_drone({"cmd": "mode", "mode": req.mode.value})
     return {**controller.set_mode(req.mode), **_link(sent)}
+
+
+def _native_maybe(action: str) -> dict | None:
+    """Encaminha a acao ao link UDP nativo E88 quando habilitado e suportado pelo perfil."""
+    st = e88_native.status()
+    if not st["config"].get("enabled"):
+        return None
+    caps = st.get("profile_spec", {}).get("capabilities") or []
+    if action not in caps:
+        return {"ok": False, "error": "unsupported_by_profile", "action": action}
+    return e88_native.action(action)
+
+
+def _lifecycle(cmd: str, payload: dict, native_action: str | None = None) -> dict:
+    sent = udp_receiver.send_to_drone(payload)
+    out = {**_link(sent)}
+    nat = _native_maybe(native_action) if native_action else None
+    if nat is not None:
+        out["native"] = nat
+    return out
+
+
+class TakeoffRequest(BaseModel):
+    alt_m: float = Field(1.5, ge=0.3, le=30.0)
+
+
+@app.post("/api/takeoff")
+def api_takeoff(req: TakeoffRequest | None = None) -> dict:
+    """Decolar: exige ARM previo; envia takeoff (JSON UDP) e acao nativa quando habilitada."""
+    req = req or TakeoffRequest()
+    if not controller.state.armed:
+        raise HTTPException(status_code=409, detail="requires_armed")
+    controller.set_mode(FlightMode.HOVER)
+    return {"ok": True, "cmd": "takeoff", "alt_m": req.alt_m, "mode": "HOVER",
+            **_lifecycle("takeoff", {"cmd": "takeoff", "alt_m": req.alt_m}, native_action="takeoff")}
+
+
+@app.post("/api/land")
+def api_land() -> dict:
+    """Pousar (sempre permitido, mesmo desarmado): envia land; RTL/missao param."""
+    controller.set_mode(FlightMode.LAND)
+    return {"ok": True, "cmd": "land", "mode": "LAND",
+            **_lifecycle("land", {"cmd": "land"}, native_action="land")}
+
+
+@app.post("/api/hover")
+def api_hover() -> dict:
+    """Pairar (hover): mantem posicao/altitude."""
+    controller.set_mode(FlightMode.HOVER)
+    return {"ok": True, "cmd": "hover", "mode": "HOVER",
+            **_lifecycle("hover", {"cmd": "hover"}, native_action="altitude_hold_on")}
+
+
+@app.post("/api/rtl")
+def api_rtl() -> dict:
+    """Retornar para casa (RTL)."""
+    controller.set_mode(FlightMode.RTL)
+    return {"ok": True, "cmd": "rtl", "mode": "RTL",
+            **_lifecycle("rtl", {"cmd": "rtl"}, native_action="return_home")}
+
+
+@app.post("/api/emergency_stop")
+def api_emergency_stop() -> dict:
+    """Parada de emergencia: corta motores (pode causar queda). Sempre permitido."""
+    controller.stop_all_motors()
+    controller.set_mode(FlightMode.IDLE)
+    controller.set_arm(False)
+    return {"ok": True, "cmd": "emergency_stop", "armed": False, "mode": "IDLE",
+            "warning": "corte de motores; nao equivale a pouso controlado",
+            **_lifecycle("emergency_stop", {"cmd": "emergency_stop"}, native_action="emergency_stop")}
+
+
+@app.post("/api/scan/stop")
+def api_scan_stop() -> dict:
+    sent = udp_receiver.send_to_drone({"cmd": "scan_stop"})
+    return {"ok": True, "cmd": "scan_stop", **_link(sent)}
+
+
+class E88NativeConfigRequest(BaseModel):
+    enabled: bool | None = None
+    profile: str | None = None
+    host: str | None = None
+    port: int | None = None
+    rate_hz: int | None = None
+    gear: int | None = None
+    deadman: bool | None = None
+    deadman_timeout_ms: int | None = None
+    allow_flight_commands: bool | None = None
+    camera_front_code: int | None = None
+    camera_bottom_code: int | None = None
+
+
+class E88NativeRcRequest(BaseModel):
+    roll: float = Field(0.0, ge=-1.0, le=1.0)
+    pitch: float = Field(0.0, ge=-1.0, le=1.0)
+    throttle: float = Field(0.0, ge=-1.0, le=1.0)
+    yaw: float = Field(0.0, ge=-1.0, le=1.0)
+
+
+class E88NativeActionRequest(BaseModel):
+    action: str
+    headless: bool = False
+
+
+def _persist_native_config() -> None:
+    try:
+        db.set_kv("e88_native_config", dict(e88_native.status()["config"]))
+    except Exception:
+        pass
+
+
+@app.get("/api/e88/native/status")
+def api_e88_native_status() -> dict:
+    return {"ok": True, **e88_native.status(), "profiles": E88_NATIVE_PROFILES}
+
+
+@app.post("/api/e88/native/config")
+def api_e88_native_config(req: E88NativeConfigRequest) -> dict:
+    """Seleciona o perfil UDP nativo E88 (legacy9/gl21/wifi8) e liga/desliga o link."""
+    try:
+        st = e88_native.configure(**req.model_dump(exclude_none=True))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    _persist_native_config()
+    return {"ok": True, **st}
+
+
+@app.post("/api/e88/native/rc")
+def api_e88_native_rc(req: E88NativeRcRequest) -> dict:
+    """Eixos normalizados [-1,1] para o link nativo (deadman zera apos timeout)."""
+    if not e88_native.status()["config"].get("enabled"):
+        raise HTTPException(status_code=409, detail="native_link_disabled")
+    res = e88_native.set_rc(req.roll, req.pitch, req.throttle, req.yaw)
+    return {"ok": True, **res}
+
+
+@app.post("/api/e88/native/action")
+def api_e88_native_action(req: E88NativeActionRequest) -> dict:
+    """Acao binaria nativa: takeoff, land, emergency_stop, flip, camera_front/bottom, etc."""
+    res = e88_native.action(req.action, headless=req.headless)
+    if not res.get("ok"):
+        raise HTTPException(status_code=409, detail=res.get("error", "rejected"))
+    return {"ok": True, **res}
+
+
+@app.post("/api/e88/native/stop")
+def api_e88_native_stop() -> dict:
+    e88_native.shutdown()
+    _persist_native_config()
+    return {"ok": True, **e88_native.status()}
+
+
+def _command_catalog() -> list[dict[str, Any]]:
+    """Mapa completo dos comandos que a base sabe enviar (JSON UDP + nativo E88)."""
+    return [
+        # pre-flighto / link
+        {"id": "arm", "phase": "preflight", "label": "Armar motores", "method": "POST", "endpoint": "/api/arm", "body": {"arm": True}, "udp": {"cmd": "arm", "arm": True}},
+        {"id": "disarm", "phase": "preflight", "label": "Desarmar motores", "method": "POST", "endpoint": "/api/arm", "body": {"arm": False}, "udp": {"cmd": "arm", "arm": False}},
+        {"id": "cal_imu", "phase": "preflight", "label": "Calibrar giroscópio/IMU", "method": "POST", "endpoint": "/api/calibration/gyro", "body": {}, "udp": {"cmd": "cal_imu"}},
+        {"id": "cal_mag", "phase": "preflight", "label": "Calibrar bússola", "method": "POST", "endpoint": "/api/cal/mag", "body": {}, "udp": {"cmd": "cal_mag"}},
+        {"id": "diag_flow", "phase": "preflight", "label": "Diagnóstico fluxo óptico", "method": "POST", "endpoint": "/api/diag/flow", "body": {}, "udp": {"cmd": "diag_flow"}},
+        {"id": "diag_baro_gps", "phase": "preflight", "label": "Diagnóstico barômetro/GPS", "method": "POST", "endpoint": "/api/diag/baro_gps", "body": {}, "udp": {"cmd": "diag_baro_gps"}},
+        {"id": "fw_reboot", "phase": "preflight", "label": "Reiniciar firmware", "method": "POST", "endpoint": "/api/fw/reboot", "body": {}, "udp": {"cmd": "fw_reboot"}},
+        {"id": "trim", "phase": "preflight", "label": "Trim dos eixos", "method": "POST", "endpoint": "/api/trim", "body": {"roll": 0.0, "pitch": 0.0, "yaw": 0.0, "throttle": 0.0}, "udp": {"cmd": "trim", "trim": {"roll": 0.0, "pitch": 0.0, "yaw": 0.0, "throttle": 0.0}}},
+        {"id": "motor_test", "phase": "preflight", "label": "Teste de motor (desarmado)", "method": "POST", "endpoint": "/api/motor/test", "body": {"channel": 1, "duty": 0.1, "duration_s": 1.5}, "udp": {"cmd": "motor_test", "channel": 1, "duty": 0.1, "duration_s": 1.5}},
+        {"id": "motor_start_all", "phase": "preflight", "label": "Motor start all (bancada)", "method": "POST", "endpoint": "/api/motor/start_all", "body": {"throttle": 0.15}, "udp": {"cmd": "motor_start_all", "throttle": 0.15}},
+        {"id": "c3_serial_connect", "phase": "preflight", "label": "Conectar ESP32-C3 (USB serial)", "method": "POST", "endpoint": "/api/c3/serial/connect", "body": {"port": "COM6", "baudrate": 115200}, "udp": None},
+        {"id": "s3_sync_map", "phase": "preflight", "label": "Enviar mapa ao S3 (C3)", "method": "POST", "endpoint": "/api/s3/sync-map", "body": {"max_anchors": 48, "max_fingerprints": 64, "waypoints": []}, "udp": None},
+        # decolagem
+        {"id": "takeoff", "phase": "takeoff", "label": "Decolar (exige ARM)", "method": "POST", "endpoint": "/api/takeoff", "body": {"alt_m": 1.5}, "udp": {"cmd": "takeoff", "alt_m": 1.5}, "native_action": "takeoff"},
+        {"id": "hover", "phase": "takeoff", "label": "Pairar (hover)", "method": "POST", "endpoint": "/api/hover", "body": {}, "udp": {"cmd": "hover"}, "native_action": "altitude_hold_on"},
+        # voo manual / modos
+        {"id": "rc", "phase": "flight", "label": "RC manual (arma + Livre/Pairar)", "method": "POST", "endpoint": "/api/rc", "body": {"throttle": 0.0, "yaw": 0.0, "pitch": 0.0, "roll": 0.0}, "udp": {"cmd": "rc", "throttle": 0.0, "yaw": 0.0, "pitch": 0.0, "roll": 0.0}},
+        {"id": "mode_free", "phase": "flight", "label": "Modo Livre (IDLE/FREE)", "method": "POST", "endpoint": "/api/mode", "body": {"mode": "FREE"}, "udp": {"cmd": "mode", "mode": "FREE"}},
+        {"id": "mode_route", "phase": "flight", "label": "Modo Missão (ROUTE)", "method": "POST", "endpoint": "/api/mode", "body": {"mode": "ROUTE"}, "udp": {"cmd": "mode", "mode": "ROUTE"}},
+        {"id": "mode_hover", "phase": "flight", "label": "Modo HOVER", "method": "POST", "endpoint": "/api/mode", "body": {"mode": "HOVER"}, "udp": {"cmd": "mode", "mode": "HOVER"}},
+        {"id": "mode_rtl", "phase": "flight", "label": "Modo RTL", "method": "POST", "endpoint": "/api/mode", "body": {"mode": "RTL"}, "udp": {"cmd": "mode", "mode": "RTL"}},
+        {"id": "mode_land", "phase": "landing", "label": "Modo LAND", "method": "POST", "endpoint": "/api/mode", "body": {"mode": "LAND"}, "udp": {"cmd": "mode", "mode": "LAND"}},
+        {"id": "rtl", "phase": "landing", "label": "Retornar para casa", "method": "POST", "endpoint": "/api/rtl", "body": {}, "udp": {"cmd": "rtl"}, "native_action": "return_home"},
+        {"id": "scan_step", "phase": "flight", "label": "Varredura em passos (giro)", "method": "POST", "endpoint": "/api/scan/step", "body": {"step_deg": 45.0, "dwell_ms": 350, "capture_scan": True}, "udp": {"cmd": "scan_step", "step_deg": 45.0, "dwell_ms": 350, "capture_scan": True}},
+        {"id": "scan_stop", "phase": "flight", "label": "Parar varredura", "method": "POST", "endpoint": "/api/scan/stop", "body": {}, "udp": {"cmd": "scan_stop"}},
+        {"id": "nudge_right", "phase": "flight", "label": "Deslocar à direita (par pseudo-estéreo)", "method": "POST", "endpoint": "/api/mapping/pairs/start", "body": {"step_deg": 45.0, "dwell_ms": 350}, "udp": {"cmd": "nudge_right", "meters": 0.12, "settle_ms": 350, "step": 0}},
+        {"id": "follow_lock", "phase": "flight", "label": "Travar alvo (follow, base ligada)", "method": "POST", "endpoint": "/api/follow/lock", "body": {"x": 320, "y": 240}, "udp": None},
+        {"id": "follow_control", "phase": "flight", "label": "Ligar/desligar controle do follow", "method": "POST", "endpoint": "/api/follow/control", "body": {"enabled": True}, "udp": None},
+        {"id": "follow_release", "phase": "flight", "label": "Soltar alvo do follow", "method": "POST", "endpoint": "/api/follow/release", "body": {}, "udp": None},
+        {"id": "hold_map", "phase": "flight", "label": "Pairar mapeando", "method": "POST", "endpoint": "/api/hold/map", "body": {"step_deg": 45.0, "dwell_ms": 350, "capture_scan": True}, "udp": {"cmd": "hold"}},
+        {"id": "hold_stop", "phase": "flight", "label": "Parar hold mapeando", "method": "POST", "endpoint": "/api/hold/stop", "body": {}, "udp": {"cmd": "scan_stop"}},
+        {"id": "recognize_start", "phase": "flight", "label": "Reconhecer localidade", "method": "POST", "endpoint": "/api/recognize/start", "body": {"step_deg": 45.0, "dwell_ms": 350, "capture_scan": True}, "udp": {"cmd": "scan_step", "purpose": "recognition"}},
+        {"id": "recognize_stop", "phase": "flight", "label": "Parar reconhecimento", "method": "POST", "endpoint": "/api/recognize/stop", "body": {}, "udp": {"cmd": "scan_stop"}},
+        {"id": "route_upload", "phase": "mission", "label": "Enviar missão (waypoints)", "method": "POST", "endpoint": "/api/route/upload", "body": {"waypoints": []}, "udp": {"cmd": "route_upload", "waypoints": []}},
+        {"id": "route_start", "phase": "mission", "label": "Iniciar missão", "method": "POST", "endpoint": "/api/route/start", "body": {}, "udp": {"cmd": "route_start"}},
+        {"id": "route_stop", "phase": "mission", "label": "Abortar missão", "method": "POST", "endpoint": "/api/route/stop", "body": {}, "udp": {"cmd": "route_stop"}},
+        # pouso / seguranca
+        {"id": "land", "phase": "landing", "label": "Pousar", "method": "POST", "endpoint": "/api/land", "body": {}, "udp": {"cmd": "land"}, "native_action": "land"},
+        {"id": "emergency_stop", "phase": "safety", "label": "Parada de emergência (corta motores)", "method": "POST", "endpoint": "/api/emergency_stop", "body": {}, "udp": {"cmd": "emergency_stop"}, "native_action": "emergency_stop"},
+        {"id": "motor_stop_all", "phase": "safety", "label": "Parar todos os motores", "method": "POST", "endpoint": "/api/motor/stop_all", "body": {}, "udp": {"cmd": "motor_stop_all"}},
+        # configuracao / nativo
+        {"id": "e88_native_config", "phase": "native", "label": "Configurar perfil nativo E88", "method": "POST", "endpoint": "/api/e88/native/config", "body": {"enabled": True, "profile": "e88pro_7099_legacy9", "host": "192.168.1.1", "port": 7099, "allow_flight_commands": True}, "udp": None},
+        {"id": "e88_native_action", "phase": "native", "label": "Ação nativa E88 (takeoff/land/emergency/camera/...)", "method": "POST", "endpoint": "/api/e88/native/action", "body": {"action": "takeoff"}, "udp": None},
+        {"id": "e88_native_rc", "phase": "native", "label": "RC nativo E88 (frames binários)", "method": "POST", "endpoint": "/api/e88/native/rc", "body": {"roll": 0.0, "pitch": 0.0, "throttle": 0.0, "yaw": 0.0}, "udp": None},
+        {"id": "e88_raw", "phase": "native", "label": "Comando bruto JSON (passthrough)", "method": "POST", "endpoint": "/api/e88/command", "body": {"source": "base", "cmd": {"cmd": "raw"}}, "udp": None},
+    ]
+
+
+@app.get("/api/commands")
+def api_commands() -> dict:
+    """Catálogo completo de comandos que a base sabe enviar (do arm ao pouso)."""
+    cmds = _command_catalog()
+    phases: dict[str, int] = {}
+    for c in cmds:
+        phases[c["phase"]] = phases.get(c["phase"], 0) + 1
+    return {"ok": True, "count": len(cmds), "phases": phases,
+            "json_link": {"target": udp_receiver.status().get("drone_addr"),
+                          "listening": udp_receiver.status().get("listening")},
+            "native_link": {"enabled": bool(e88_native.status()["config"].get("enabled")),
+                            "profile": e88_native.status()["config"].get("profile")},
+            "commands": cmds}
 
 
 class FollowLockRequest(BaseModel):

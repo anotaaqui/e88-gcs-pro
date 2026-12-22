@@ -124,6 +124,44 @@ def test_redeteccao_assincrona_usa_residuo_do_frame_capturado():
     assert abs(cx - (50 + 20 + 45)) < 15
 
 
+def test_lock_por_ponto_em_alvo_pequeno_gera_caixa_pequena_e_segue():
+    """Top view: carro com ~20x10 px. A caixa do lock por ponto tem de ser pequena,
+    não a 150x110 fixa, e o LK tem de conseguir seguir com poucos cantos."""
+    img = np.full((540, 960, 3), 110, np.uint8)
+    rng = np.random.default_rng(11)
+    small = rng.integers(0, 255, (10, 20, 3), dtype=np.uint8)
+    img[300:310, 400:420] = small
+    tr = FollowTracker()
+    st = tr.lock(img, (410, 305), [])
+    assert st["active"] and st["class_name"] == "ponto"
+    bw = st["bbox"][2] - st["bbox"][0]
+    bh = st["bbox"][3] - st["bbox"][1]
+    assert bw <= 40 and bh <= 30, (bw, bh)
+    assert st["bbox"][0] <= 410 <= st["bbox"][2] and st["bbox"][1] <= 305 <= st["bbox"][3]
+    for i in range(1, 16):
+        f = np.full((540, 960, 3), 110, np.uint8)
+        f[300:310, 400 + 2 * i:420 + 2 * i] = small
+        st = tr.update(f)
+    cx = (st["bbox"][0] + st["bbox"][2]) / 2
+    assert st["state"] == "TRACKING" and abs(cx - (410 + 30)) < 12
+
+
+def test_snap_rejeita_deteccao_de_fundo_gigante_em_trava_por_ponto():
+    """YOLOE em vídeo aéreo devolve 'morro'/'predio' do tamanho do cenário: o snap não
+    pode transformar a caixa pequena do carro em meio frame."""
+    img = np.full((540, 960, 3), 110, np.uint8)
+    rng = np.random.default_rng(3)
+    img[300:310, 400:420] = rng.integers(0, 255, (10, 20, 3), dtype=np.uint8)
+    tr = FollowTracker()
+    tr.lock(img, (410, 305), [])
+    gen = tr.generation
+    st = tr.apply_snap(gen, {"class_name": "morro", "confidence": 0.6, "bbox": [0, 0, 900, 500]})
+    assert st is None
+    st = tr.status_dict()
+    assert st["class_name"] == "ponto"
+    assert (st["bbox"][2] - st["bbox"][0]) <= 40
+
+
 def test_oclusao_faz_coast_sem_resemeear():
     tr = FollowTracker()
     tr.lock(_frame_with_rect(50, 80), (90, 110), [{"class_name": "carro", "confidence": 0.9, "bbox": [50, 80, 140, 140]}])

@@ -1,5 +1,13 @@
 # Changelog — E88 GCS Pro
 
+## 0.9.14 (2026-12-22)
+
+- Ciclo completo de comandos na base: /api/takeoff (exige ARM), /api/land, /api/hover, /api/rtl, /api/emergency_stop, /api/scan/stop; botoes Decolar/Pairar/Pousar/Emergencia no painel + acoes PS2; GET /api/commands com o catalogo (do arm ao pouso).
+- Fix do RC: aceito armado em IDLE/FREE/HOVER (antes exigia FREE e o painel manda IDLE em "Livre").
+- Protocolo nativo E88 (e88_native.py): perfis legacy9/gl21/wifi8 (uav20 experimental bloqueado), link UDP em thread com deadman/heartbeat e acoes binarias (takeoff/land/emergency/camera/cal/headless/return_home/altitude_hold/...); endpoints /api/e88/native/*; desligado por padrao e nao sobe sozinho apos restart.
+- Firmware ESP32-S3 com parser JSON de todos os comandos da base, command_ack e telemetria 1 Hz via C3.
+- Dados de simulacao na 183 limpos (malha, nuvem/EKF, local manual, historico, RTSP de teste, galeria/cena e logs).
+
 ## 0.9.13 (2026-12-22)
 
 - **Slider 3D aplica alpha ao CENÁRIO 3D inteiro (canvas sobre a câmera).** O cruzamento é cenário ↔ câmera, não material do modelo: `alpha3d` agora controla `opacity` do canvas WebGL `povThree` (grid, drone, bússola, rotas, âncoras, nuvem e malha juntos), indo até 0 para deixar só a imagem da câmera. O slider Cam (`alphaCam`) segue no `povDroneCam`. Removido o alpha por material introduzido na 0.9.12 (não mexia no resto da cena e ainda transformava 0 em 0,88 pelo `|| 0.88`).

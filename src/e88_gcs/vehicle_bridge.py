@@ -454,7 +454,7 @@ class VehicleController:
         return {"armed": self.state.armed}
 
     def set_mode(self, mode: FlightMode) -> dict:
-        if mode != FlightMode.FREE:
+        if mode not in (FlightMode.FREE, FlightMode.IDLE, FlightMode.HOVER):
             self.state.last_rc = RcSetpoint()
         if mode != FlightMode.ROUTE:
             self.mission.stop()
@@ -462,7 +462,9 @@ class VehicleController:
         return {"mode": self.state.mode.value}
 
     def set_rc(self, rc: RcSetpoint) -> dict:
-        if not self.state.armed or self.state.mode != FlightMode.FREE:
+        # Manual aceito armado em IDLE/FREE/HOVER (o painel manda IDLE em "Livre" e o
+        # default do estado e IDLE; exigir FREE rejeitava o RC antes de decolar).
+        if not self.state.armed or self.state.mode not in (FlightMode.FREE, FlightMode.IDLE, FlightMode.HOVER):
             self.state.last_rc = RcSetpoint()
             return {"accepted": False, "reason": "requires_armed_free_mode"}
         self.state.last_rc = rc

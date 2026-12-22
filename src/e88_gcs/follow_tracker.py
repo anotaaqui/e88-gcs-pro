@@ -96,13 +96,73 @@ class FollowTracker:
     # ---------- lock ----------
     def _seed_points(self, gray, box):
         x1, y1, x2, y2 = [float(v) for v in box]
+        bw, bh = max(1.0, x2 - x1), max(1.0, y2 - y1)
+        # alvos pequenos (carro visto de cima: ~10-30 px): inset/minDistance proporcionais
+        # à caixa; com 4/8 px fixos a máscara ficava vazia ou sem cantos.
+        inset = max(1, min(4, int(round(0.12 * min(bw, bh)))))
+        min_dist = max(2, min(8, int(round(0.10 * min(bw, bh)))))
         mask = np.zeros(gray.shape, np.uint8)
         h, w = gray.shape[:2]
-        cv2.rectangle(mask, (max(0, int(x1 + 4)), max(0, int(y1 + 4))),
-                      (min(w - 1, int(x2 - 4)), min(h - 1, int(y2 - 4))), 255, -1)
+        cv2.rectangle(mask, (max(0, int(x1 + inset)), max(0, int(y1 + inset))),
+                      (min(w - 1, int(x2 - inset)), min(h - 1, int(y2 - inset))), 255, -1)
         if not mask.any():
             return None
-        return cv2.goodFeaturesToTrack(gray, 120, 0.01, 8, mask=mask)
+        pts = cv2.goodFeaturesToTrack(gray, 120, 0.01, min_dist, mask=mask)
+        return pts
+
+    @staticmethod
+    def _auto_point_box(frame_bgr, px: float, py: float) -> list[float]:
+        """Caixa inicial por ponto adaptada ao objeto sob o clique.
+        Pega uma janela local, separa do fundo pela cor (mediana da borda da janela) e usa
+        o componente conectado que contém o clique; se falhar, cai numa caixa pequena
+        proporcional ao frame (~4,5% x 6%). Para carros vistos de cima (poucos pixels)
+        evita a caixa fixa 150x110, que pegava meio cenário."""
+        h, w = frame_bgr.shape[:2]
+        R = int(max(18, min(64, round(0.09 * min(w, h)))))
+        x0, y0 = max(0, int(px) - R), max(0, int(py) - R)
+        x1, y1 = min(w, int(px) + R + 1), min(h, int(py) + R + 1)
+        patch = frame_bgr[y0:y1, x0:x1]
+        if patch.size:
+            try:
+                lab = cv2.cvtColor(patch, cv2.COLOR_BGR2LAB).astype(np.float32)
+                strips = [lab[:2].reshape(-1, 3), lab[-2:].reshape(-1, 3),
+                          lab[:, :2].reshape(-1, 3), lab[:, -2:].reshape(-1, 3)]
+                bg = np.median(np.concatenate(strips, axis=0), axis=0)
+                d = np.sqrt(((lab - bg) ** 2).sum(axis=2))
+                dn = np.clip(d * 2.0, 0, 255).astype(np.uint8)
+                t, _ = cv2.threshold(dn, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+                thr = max(18.0, float(t) / 2.0)
+                mask = (d > thr).astype(np.uint8) * 255
+                mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+                mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+                cx, cy = int(round(px - x0)), int(round(py - y0))
+                n, labels, stats, cents = cv2.connectedComponentsWithStats(mask, 8)
+                lbl = labels[cy, cx] if 0 <= cy < mask.shape[0] and 0 <= cx < mask.shape[1] else 0
+                if lbl == 0:
+                    best = None
+                    for i in range(1, n):
+                        sx, sy, sw, sh, area = stats[i]
+                        if area < 8:
+                            continue
+                        if sx - 4 <= cx <= sx + sw + 4 and sy - 4 <= cy <= sy + sh + 4:
+                            dist = math.hypot(float(cents[i][0]) - cx, float(cents[i][1]) - cy)
+                            if best is None or dist < best[0]:
+                                best = (dist, i)
+                    if best is not None:
+                        lbl = best[1]
+                if lbl > 0:
+                    sx, sy, sw, sh, area = stats[lbl]
+                    if 4 <= sw <= 2 * R and 4 <= sh <= 2 * R and area >= 8:
+                        pad = 2
+                        return [float(max(0, x0 + sx - pad)), float(max(0, y0 + sy - pad)),
+                                float(min(w, x0 + sx + sw + pad)), float(min(h, y0 + sy + sh + pad))]
+            except Exception:
+                pass
+        bw = max(14.0, min(80.0, round(w * 0.045)))
+        bh = max(10.0, min(64.0, round(h * 0.06)))
+        bx1 = min(max(0.0, px - bw / 2), max(0.0, w - bw))
+        by1 = min(max(0.0, py - bh / 2), max(0.0, h - bh))
+        return [float(bx1), float(by1), float(bx1 + bw), float(by1 + bh)]
 
     def lock(self, frame_bgr, point_xy, detections=None) -> dict:
         with self._lock:
@@ -125,10 +185,7 @@ class FollowTracker:
                 self.class_name = str(d.get("class_name") or "objeto")
                 self.confidence = float(d["confidence"]) if d.get("confidence") is not None else None
             else:
-                bw, bh = 150.0, 110.0
-                x1 = min(max(0.0, px - bw / 2), max(0.0, w - bw))
-                y1 = min(max(0.0, py - bh / 2), max(0.0, h - bh))
-                self.bbox = [x1, y1, min(float(w), x1 + bw), min(float(h), y1 + bh)]
+                self.bbox = self._auto_point_box(frame_bgr, px, py)
                 self.class_name = "ponto"
             bw = self.bbox[2] - self.bbox[0]
             bh = self.bbox[3] - self.bbox[1]
@@ -305,6 +362,13 @@ class FollowTracker:
             dh = float(b[3]) - float(b[1])
             if dw < 4.0 or dh < 4.0:
                 return None
+            # trava por ponto (alvo pequeno): não deixa uma detecção de fundo gigante
+            # (ex.: YOLOE vendo 'morro'/'predio' em vídeo aéreo) trocar a caixa do carro
+            # por meio cenário; só aceita detecção compatível (até 6x a caixa inicial).
+            if self.class_name == "ponto" and self.lock_size:
+                lw, lh = float(self.lock_size[0]), float(self.lock_size[1])
+                if dw > 6.0 * lw or dh > 6.0 * lh:
+                    return None
             dcx, dcy = (float(b[0]) + float(b[2])) / 2, (float(b[1]) + float(b[3])) / 2
             offx, offy = dcx - self._snap_ref[0], dcy - self._snap_ref[1]
             cx, cy = float(self.kf.x[0]) + offx, float(self.kf.x[1]) + offy
@@ -386,7 +450,9 @@ class FollowTracker:
         # err e o erro fotometrico do patch LK: em JPEG (q<=78) fica ~4-9 mesmo com movimento
         # correto; o limite antigo (3.0) rejeitava quase todos os pontos e jogava em COAST.
         good = (status.reshape(-1) == 1) & (st2.reshape(-1) == 1) & (fb < 1.5) & (err.reshape(-1) < 12.0)
-        if int(good.sum()) < 6 or float(good.mean()) < 0.4:
+        # alvos pequenos têm poucos cantos (~4-15): exige 4 bons em vez de 6 fixos
+        min_good = 4 if len(p0) <= 24 else 6
+        if int(good.sum()) < min_good or float(good.mean()) < 0.35:
             return None, False, None, 1.0, 0.0
         gp0, gp1 = p0[good], p1[good]
         disp = np.median(gp1 - gp0, axis=0)

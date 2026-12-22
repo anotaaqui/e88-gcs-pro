@@ -1,4 +1,13 @@
-# E88 GCS Pro v49 (0.9.13)
+# E88 GCS Pro v49 (0.9.14)
+
+## 0.9.14 — Ciclo completo de comandos (arm → decolar → voo → pousar/emergência) + protocolo nativo E88
+
+- **Endpoints de ciclo de voo:** `POST /api/takeoff` (exige ARM; `alt_m`; envia `{"cmd":"takeoff","alt_m":...}` e entra em HOVER), `POST /api/land` (`{"cmd":"land"}`, modo LAND), `POST /api/hover`, `POST /api/rtl`, `POST /api/emergency_stop` (corta motores, desarma, modo IDLE; sempre permitido, com aviso de queda), `POST /api/scan/stop`. Botões **Decolar, Pairar, Pousar, Emergência** no painel de missão + ações PS2 (`takeoff_hover`, `hover_now`, `land_now`, `emergency_stop`).
+- **Catálogo de comandos:** `GET /api/commands` lista tudo que a base sabe enviar (pré-voo, decolagem, voo, missão, pouso, segurança, nativo) com endpoint, corpo e payload UDP (`cmd`/JSON) e ação nativa correspondente.
+- **Correção do RC:** `set_rc` aceita armado em IDLE/FREE/HOVER (antes exigia FREE, mas o painel manda IDLE em “Livre” e o estado inicial é IDLE — o RC era rejeitado antes de decolar). `set_mode` não zera mais o RC em HOVER/IDLE.
+- **Protocolo nativo E88 (`src/e88_gcs/e88_native.py`):** portados os perfis `e88pro_7099_legacy9` (9 bytes), `e88pro_7099_gl21` (21 bytes) e `wifi_8k_8090` (8 bytes) do e88-pro-bridge, com `wifi_uav20_experimental` bloqueado para voo. Link UDP em thread na taxa do perfil com eixos normalizados, deadman (300 ms → neutro), heartbeat do perfil e ações binárias: takeoff, land, emergency_stop, flip, headless on/off, return_home, calibrate_gyro, altitude_hold on/off, camera_front/bottom, stop_flight, lock/unlock, enter/exit_wifi_control. Endpoints `GET /api/e88/native/status`, `POST /api/e88/native/config` (perfil/host/porta/gear/deadman/`allow_flight_commands`; desligado por padrão e não sobe sozinho após restart), `POST /api/e88/native/action`, `POST /api/e88/native/rc`, `POST /api/e88/native/stop`. Os endpoints de ciclo (`takeoff/land/hover/rtl/emergency_stop`) também disparam a ação nativa quando o link está habilitado.
+- **Firmware ESP32-S3 (`firmware/esp32_s3_drone_soop/esp32_s3_drone_soop.ino`):** parser JSON sem biblioteca nova para todos os comandos da base (arm, mode, takeoff, land, hover, rtl, emergency_stop, motor_stop_all, rc, scan_step, scan_stop, nudge_right, hold, route_upload/start/stop, motor_test/start_all, cal_imu/mag, diag_flow/baro_gps, trim, ekf_config, origin_set/clear, pair_bind, vision_config, fw_reboot, anchors, anchors_bbox, reference_map_sync), com `command_ack` e telemetria 1 Hz (armed/mode/rc/scan/bbox_refs) para a base via C3.
+- **Limpeza dos dados de simulação na 183:** removidos malha densa, nuvem/EKF (`dynamic_state`), local manual, histórico, RTSP de teste, galeria/cena de teste e logs; malha/nuvem/âncoras em zero para o hardware real.
 
 ## 0.9.13 — Slider 3D controla o cenário 3D sobre a câmera
 
