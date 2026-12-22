@@ -54,7 +54,7 @@ WEB_HTML = BASE_DIR / "web" / "e88_gcs_pro.html"
 DATA_DIR = Path(os.environ.get("E88_GCS_DATA_DIR", str(BASE_DIR / "data")))
 OTA_DIR = DATA_DIR / "ota"
 
-app = FastAPI(title="E88 GCS Pro Backend", version="0.9.0")
+app = FastAPI(title="E88 GCS Pro Backend", version="0.9.5")
 
 # Token opcional de LAN: se E88_GCS_TOKEN estiver definido, mutações exigem
 # header X-GCS-Token. Sem a variável, comportamento atual (LAN confiável).
@@ -75,7 +75,7 @@ place_gallery = PlaceGallery(DATA_DIR / "place_gallery")
 # Profundidade da câmera (ORB / binocular / image-to-depth ONNX) -> nuvem/faces do mapa 3D.
 depth_pipeline = DepthPipeline()
 # Malha densa triangulada da grade de profundidade (faces texturizadas) acumulada no mapeamento.
-dense_surface = DenseSurfaceBuilder(voxel_m=0.06)
+dense_surface = DenseSurfaceBuilder(voxel_m=0.01)
 # Captura em par (pseudo-estéreo): disparidade nrs-edge ONNX (compacto, Apache-2.0) com fallback SGBM.
 pair_matcher = PairStereoMatcher()
 # Sessão de mapeamento por passo em par: captura1 -> move direita -> captura2 -> gira.

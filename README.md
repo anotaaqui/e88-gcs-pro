@@ -1,4 +1,8 @@
-# E88 GCS Pro v49 (0.9.1)
+# E88 GCS Pro v49 (0.9.5)
+
+## 0.9.5 — Correção das faces invisíveis na tela
+
+- O frontend desenhava cada face com os índices literais `[0,1,2]` em vez dos índices reais (`[q[0],q[1],q[2]]`): toda a malha era repetida a partir dos 3 primeiros vértices (patch de ~3 cm), então só os cloud points apareciam e desligar a nuvem não deixava nada. Corrigido (triângulos e quads pelos índices reais da face).
 
 ## 0.9.1 — Faces persistidas e visíveis ao abrir o app (correção)
 

@@ -1,5 +1,21 @@
 # Changelog — E88 GCS Pro
 
+## 0.9.5 (2026-12-22)
+
+- Corrige as faces invisiveis na tela: o frontend usava indices literais [0,1,2] para cada face em vez dos indices reais [q[0],q[1],q[2]] — toda a malha era desenhada repetindo os 3 primeiros vertices (patch de ~3 cm). Desligar a nuvem nao deixava nada porque a "malha" era esse patch minusculo.
+
+## 0.9.4 (2026-12-22)
+
+- Faces visiveis na tela: malha com MeshBasicMaterial (cor flat por vertice, sem depender de normais/luz), frustumCulled=false, renderOrder 2, e enquadramento da camera mais próximo da malha ao carregar.
+
+## 0.9.3 (2026-12-22)
+
+- Corrige faces invisiveis na tela: deduplicacao do DenseSurfaceBuilder com voxel 0,06 m fundia vertices vizinhos da grade densa (passo 4 px ~0,03 m a 3 m) gerando triangulos degenerados (area zero, nada rasterizado — so os cloud points apareciam; desligar nuvem nao deixava nada). Voxel de deduplicacao 0,01 m, triangulos degenerados pulados, estado persistido v2 (arquivos v1 sao ignorados no restore e a malha e reconstruida no proximo mapeamento).
+
+## 0.9.2 (2026-12-22)
+
+- Faces visiveis na tela: ao carregar a malha pela primeira vez, a camera e enquadrada nos limites da malha (centro + extensao) — antes a cena ficava minuscula na camera padrao e so os cloud points apareciam. Opacidade da malha 0,95.
+
 ## 0.9.1 (2026-12-22)
 
 - Corrige as faces na tela: o toggle Faces/Nuvem e o POV+Modelo agora buscam a malha (`refreshMapData`) ao ligar; faces ligadas por padrao ao abrir o app (botao verde + fetch automatico); opacidade da malha 0,85.

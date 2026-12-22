@@ -1491,6 +1491,7 @@
       if (cloudPointsObj) { scene3d.remove(cloudPointsObj); cloudPointsObj.geometry?.dispose?.(); cloudPointsObj = null; }
       if (meshSurfaceObj) { scene3d.remove(meshSurfaceObj); meshSurfaceObj.geometry?.dispose?.(); meshSurfaceObj = null; }
       state.meshRev = null;
+      state._meshFramed = false;
     }
 
     async function refreshMapData() {
@@ -1559,20 +1560,47 @@
             } else if (verts.length && faces.length) {
               const triPos = [], triCol = [];
               faces.forEach(q => {
-                const quads = q.length === 4 ? [[0,1,2],[0,2,3]] : [[0,1,2]];
-                quads.forEach(([a,b,c]) => [a,b,c].forEach(idx => {
-                  const v = verts[idx], rgb = cols[idx] || [56,189,248];
-                  triPos.push(v[0], v[2], -v[1]); triCol.push(rgb[0]/255, rgb[1]/255, rgb[2]/255);
-                }));
+                // indices REAIS da face (q[0],q[1],...): usar [0,1,2] literal desenhava sempre
+                // os 3 primeiros vertices (patch de 3 cm) — era por isso que as faces nao apareciam.
+                const tris = q.length === 4 ? [[q[0], q[1], q[2]], [q[0], q[2], q[3]]] : [[q[0], q[1], q[2]]];
+                tris.forEach(([a, b, c]) => {
+                  const vs3 = [verts[a], verts[b], verts[c]];
+                  if (!vs3[0] || !vs3[1] || !vs3[2]) return;
+                  vs3.forEach((v, ix) => {
+                    const rgb = cols[[a, b, c][ix]] || [56, 189, 248];
+                    triPos.push(v[0], v[2], -v[1]); triCol.push(rgb[0] / 255, rgb[1] / 255, rgb[2] / 255);
+                  });
+                });
               });
               if (meshSurfaceObj) { scene3d.remove(meshSurfaceObj); meshSurfaceObj.geometry?.dispose?.(); }
               const geo = new THREE.BufferGeometry();
               geo.setAttribute('position', new THREE.Float32BufferAttribute(triPos, 3));
               geo.setAttribute('color', new THREE.Float32BufferAttribute(triCol, 3));
               geo.computeVertexNormals();
-              meshSurfaceObj = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ vertexColors: true, side: THREE.DoubleSide, transparent: true, opacity: 0.85 }));
+              meshSurfaceObj = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.DoubleSide }));
               meshSurfaceObj.visible = state.showFaces;
+              meshSurfaceObj.frustumCulled = false;
+              meshSurfaceObj.renderOrder = 2;
               scene3d.add(meshSurfaceObj);
+              window.__e88Mesh = meshSurfaceObj;
+              if (!state._meshFramed && verts.length) {
+                // Enquadra a camera na malha na primeira carga: sem isto a cena mapeada fica
+                // minuscula na camera padrao e so os cloud points aparecem (faces invisiveis).
+                state._meshFramed = true;
+                const mn = [Infinity, Infinity, Infinity], mx = [-Infinity, -Infinity, -Infinity];
+                verts.forEach(v => {
+                  const p = [v[0], v[2], -v[1]];
+                  for (let ax = 0; ax < 3; ax++) {
+                    if (p[ax] < mn[ax]) mn[ax] = p[ax];
+                    if (p[ax] > mx[ax]) mx[ax] = p[ax];
+                  }
+                });
+                const cen = [(mn[0] + mx[0]) / 2, (mn[1] + mx[1]) / 2, (mn[2] + mx[2]) / 2];
+                const ext = Math.max(2, mx[0] - mn[0], mx[1] - mn[1], mx[2] - mn[2]);
+                controls3d.target.set(cen[0], cen[1], cen[2]);
+                cam3d.position.set(cen[0] + ext * 0.42, cen[1] + ext * 0.30, cen[2] + ext * 0.58);
+                controls3d.update();
+              }
               state.meshRev = rev;
             }
           }

@@ -73,6 +73,9 @@ def test_faces_toggle_actually_loads_mesh():
     assert "refreshMapData()" in trecho
     assert "max_faces=30000" in html
     assert "showFaces: true" in html  # faces visiveis por padrao ao abrir o app
+    assert "_meshFramed" in html and "controls3d.target.set" in html  # camera enquadra a malha ao carregar
+    # Regressao: indices literais [0,1,2] desenhava sempre os 3 primeiros vertices (patch de 3 cm)
+    assert "[[q[0], q[1], q[2]], [q[0], q[2], q[3]]]" in html
 
 
 def _grid_points(step=2, n=6):
@@ -135,6 +138,22 @@ def test_ekf_state_roundtrip_and_dynamic_cloud_persists(tmp_path):
     c2 = VehicleController(data_dir=tmp_path / "outro")
     assert c2.restore_dynamic_state(data) is True
     assert len(c2.slam.cloud) == 1
+
+
+def test_dense_builder_near_grid_not_degenerate():
+    # Regressao: voxel 0,06 fundia vertices da grade (passo ~0,03 m a 3 m) -> triangulos
+    # degenerados (area zero) removidos no render; so os cloud points apareciam.
+    from e88_gcs.depth_sources import DenseSurfaceBuilder
+    b = DenseSurfaceBuilder(voxel_m=0.01)
+    pts = []
+    for gy in range(6):
+        for gx in range(6):
+            pts.append({"x": gx * 0.03, "y": 3.0, "z": gy * 0.03, "r": 200, "g": 100, "b": 50,
+                        "u": gx * 4 + 2, "v": gy * 4 + 2, "gu": gx * 4 + 2, "gv": gy * 4 + 2})
+    r = b.add_frame(pts, step_px=4, max_edge_m=1.0)
+    assert r["faces_added"] == 50
+    m = b.mesh(max_faces=1000)
+    assert all(len(set(f)) == 3 for f in m["faces"])
 
 
 def test_esp32_bbox_refs_only_vectors():

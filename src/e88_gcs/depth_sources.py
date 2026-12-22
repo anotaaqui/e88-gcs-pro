@@ -509,7 +509,10 @@ class DenseSurfaceBuilder:
 
     def __init__(self, voxel_m: float = 0.10, max_vertices: int = 60_000,
                  max_faces: int = 80_000, max_edge_m: float = 1.2) -> None:
-        self.voxel_m = max(0.02, float(voxel_m or 0.10))
+        # voxel de deduplicacao: TEM de ser menor que o espacamento da grade amostrada
+        # (passo 4 px a ~3 m = ~0,026 m); com 0,06 m vertices vizinhos fundiam e os
+        # triangulos ficavam degenerados (area zero -> invisiveis no render 3D).
+        self.voxel_m = max(0.005, float(voxel_m or 0.10))
         self.max_vertices = max(1000, int(max_vertices))
         self.max_faces = max(1000, int(max_faces))
         self.default_max_edge_m = max(0.1, float(max_edge_m or 1.2))
@@ -538,7 +541,7 @@ class DenseSurfaceBuilder:
     def serialize_state(self) -> dict:
         """Estado completo p/ persistencia (sobreviver a restart): vertices/cores/faces/rev."""
         with self._lock:
-            return {"version": 1, "voxel_m": self.voxel_m, "max_vertices": self.max_vertices,
+            return {"version": 2, "voxel_m": self.voxel_m, "max_vertices": self.max_vertices,
                     "max_faces": self.max_faces, "default_max_edge_m": self.default_max_edge_m,
                     "vertices": [list(v) for v in self._vertices],
                     "colors": [list(c) for c in self._colors],
@@ -549,6 +552,8 @@ class DenseSurfaceBuilder:
         try:
             if not isinstance(data, dict):
                 return False
+            if int(data.get("version", 1) or 1) < 2:
+                return False  # v1: deduplicacao grossa gerava triangulos degenerados
             verts = data.get("vertices") or []
             cols = data.get("colors") or []
             faces = data.get("faces") or []
@@ -633,6 +638,8 @@ class DenseSurfaceBuilder:
                 if min(a, b, c, d) < 0:
                     continue
                 for tri in ((a, b, c), (a, c, d)):
+                    if len({a, b, c, d} & set(tri)) < 3 or len(set(tri)) < 3:
+                        continue  # triangulo degenerado (vertices fundidos pelo voxel)
                     key = tuple(sorted(tri))
                     if key in self._fkeys:
                         continue
