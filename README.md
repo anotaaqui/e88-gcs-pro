@@ -1,4 +1,8 @@
-# E88 GCS Pro v49 (0.9.11)
+# E88 GCS Pro v49 (0.9.12)
+
+## 0.9.12 — Slider 3D do modelo com alpha real (0..1)
+
+- O slider **3D** agora aplica opacidade à nuvem de pontos e à malha densa em tempo real (`alpha3dValue` + `apply3dAlpha`), inclusive em **0** — antes o `|| 0.88` transformava zero no padrão e a malha não era afetada. Só cai em 0,88 se o valor não for numérico.
 
 ## 0.9.11 — Follow: lock imediato, snap YOLOE assíncrono e LK em JPEG
 

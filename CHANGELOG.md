@@ -1,5 +1,9 @@
 # Changelog — E88 GCS Pro
 
+## 0.9.12 (2026-12-22)
+
+- **Slider 3D do modelo agora vai até alpha 0 (nuvem + malha densa).** O handler `alpha3d` aplica `opacity`/`transparent` em `cloudPointsObj.material` e `meshSurfaceObj.material` na hora (antes só o slider da câmera `alphaCam` tinha handler; o 3D só era lido na criação da nuvem e a malha nem recebia opacidade). Removido o fallback `|| 0.88`, que convertia o zero no valor padrão: agora só usa 0,88 quando o valor não é numérico (NaN) e satura em 0..1. `depthWrite` acompanha (ligado em alpha ≥ 1, desligado em translúcido) e o alpha atual é aplicado logo após criar nuvem/malha.
+
 ## 0.9.11 (2026-12-22)
 
 - **Follow: lock imediato + snap YOLOE assíncrono (corrige o 500 no clique).** O `/api/follow/lock` volta a 200 em ~70 ms: trava na hora pelo ponto (caixa 150×110) no frame atual e o YOLOE roda em worker assíncrono (`_follow_yolo_worker`), refinando classe/tamanho e recentralizando pelo offset detecção-centro do lock (por geração de trava; snap de trava antiga é descartado). Antes o endpoint esperava o YOLOE (~0,7 s; ~8 s no 1º uso) e ainda quebrava com `ValueError` ao fazer `array or frame` (truth value de numpy).

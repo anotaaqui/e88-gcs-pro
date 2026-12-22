@@ -1396,6 +1396,26 @@
     $('btnCamReset').onclick = () => { controls3d.target.set(0, 0, 0); cam3d.position.set(0, 6, 12); controls3d.update(); };
     $('alphaCam').oninput = () => { $('povDroneCam').style.opacity = $('alphaCam').value; };
 
+    // Alpha do MODELO 3D (nuvem + malha densa). 0 tem de ser 0 de verdade: nada de "|| 0.88",
+    // que trocava o zero pelo valor padrao. Só cai no padrao quando o valor não é numérico.
+    function alpha3dValue() {
+      const v = parseFloat($('alpha3d').value);
+      if (!Number.isFinite(v)) return 0.88;
+      return Math.min(1, Math.max(0, v));
+    }
+    function apply3dAlpha() {
+      const a = alpha3dValue();
+      [cloudPointsObj, meshSurfaceObj].forEach(obj => {
+        const mat = obj && obj.material;
+        if (!mat) return;
+        mat.transparent = a < 1;
+        mat.opacity = a;
+        mat.depthWrite = a >= 1;
+        mat.needsUpdate = true;
+      });
+    }
+    $('alpha3d').oninput = apply3dAlpha;
+
     // Follow (base ligada): "Travar alvo" + clique na câmera -> LK/Kalman/YOLOE na 183; caixa sobreposta na imagem.
     let followArmed = false, followPollTimer = null;
     function followGeom() {
@@ -1698,9 +1718,10 @@
               const geo = new THREE.BufferGeometry();
               geo.setAttribute('position', new THREE.Float32BufferAttribute(mergedPos, 3));
               geo.setAttribute('color', new THREE.Float32BufferAttribute(mergedCol, 3));
-              cloudPointsObj = new THREE.Points(geo, new THREE.PointsMaterial({ size: 0.14, vertexColors: true, transparent: true, opacity: parseFloat($('alpha3d').value) || 0.88 }));
+              cloudPointsObj = new THREE.Points(geo, new THREE.PointsMaterial({ size: 0.14, vertexColors: true, transparent: true, opacity: alpha3dValue() }));
               cloudPointsObj.visible = state.showCloud;
               scene3d.add(cloudPointsObj);
+              apply3dAlpha();
             }
           }
         }
@@ -1736,11 +1757,12 @@
               geo.setAttribute('position', new THREE.Float32BufferAttribute(triPos, 3));
               geo.setAttribute('color', new THREE.Float32BufferAttribute(triCol, 3));
               geo.computeVertexNormals();
-              meshSurfaceObj = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.DoubleSide }));
+              meshSurfaceObj = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.DoubleSide, transparent: true, opacity: alpha3dValue(), depthWrite: alpha3dValue() >= 1 }));
               meshSurfaceObj.visible = state.showFaces;
               meshSurfaceObj.frustumCulled = false;
               meshSurfaceObj.renderOrder = 2;
               scene3d.add(meshSurfaceObj);
+              apply3dAlpha();
               window.__e88Mesh = meshSurfaceObj;
               if (!state._meshFramed && verts.length) {
                 // Enquadra a camera na malha na primeira carga: sem isto a cena mapeada fica
