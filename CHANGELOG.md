@@ -1,5 +1,9 @@
 # Changelog — E88 GCS Pro
 
+## 0.9.13 (2026-12-22)
+
+- **Slider 3D aplica alpha ao CENÁRIO 3D inteiro (canvas sobre a câmera).** O cruzamento é cenário ↔ câmera, não material do modelo: `alpha3d` agora controla `opacity` do canvas WebGL `povThree` (grid, drone, bússola, rotas, âncoras, nuvem e malha juntos), indo até 0 para deixar só a imagem da câmera. O slider Cam (`alphaCam`) segue no `povDroneCam`. Removido o alpha por material introduzido na 0.9.12 (não mexia no resto da cena e ainda transformava 0 em 0,88 pelo `|| 0.88`).
+
 ## 0.9.12 (2026-12-22)
 
 - **Slider 3D do modelo agora vai até alpha 0 (nuvem + malha densa).** O handler `alpha3d` aplica `opacity`/`transparent` em `cloudPointsObj.material` e `meshSurfaceObj.material` na hora (antes só o slider da câmera `alphaCam` tinha handler; o 3D só era lido na criação da nuvem e a malha nem recebia opacidade). Removido o fallback `|| 0.88`, que convertia o zero no valor padrão: agora só usa 0,88 quando o valor não é numérico (NaN) e satura em 0..1. `depthWrite` acompanha (ligado em alpha ≥ 1, desligado em translúcido) e o alpha atual é aplicado logo após criar nuvem/malha.

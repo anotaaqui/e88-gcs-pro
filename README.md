@@ -1,4 +1,8 @@
-# E88 GCS Pro v49 (0.9.12)
+# E88 GCS Pro v49 (0.9.13)
+
+## 0.9.13 — Slider 3D controla o cenário 3D sobre a câmera
+
+- O slider **3D** regula a opacidade do canvas WebGL inteiro (`povThree` — grid, drone, bússola, rotas, âncoras, nuvem e malha) sobre a imagem da câmera, inclusive em **0** (só câmera). O slider **Cam** regula a imagem da câmera. Antes o `|| 0.88` prendia o zero no padrão.
 
 ## 0.9.12 — Slider 3D do modelo com alpha real (0..1)
 
