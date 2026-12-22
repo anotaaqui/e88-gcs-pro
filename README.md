@@ -1,4 +1,8 @@
-# E88 GCS Pro v49 (0.9.6)
+# E88 GCS Pro v49 (0.9.7)
+
+## 0.9.7 — YOLOE com 41 classes
+
+- Classes adicionadas ao modelo (`models/yoloe-26n-seg.onnx` + prompts): `fogão, móvel, armário, pia, garrafa, geladeira, tomada, bancada, lustre, lâmpada, sofá, laptop`, além das 29 anteriores. Backup do modelo de 29 classes em `models/yoloe-29classes_backup.*`.
 
 ## 0.9.6 — Orbit com posição do drone, bússola 3D e mostrador de eixos
 

@@ -1,5 +1,9 @@
 # Changelog — E88 GCS Pro
 
+## 0.9.7 (2026-12-22)
+
+- YOLOE com 41 classes: + fogão, móvel, armário, pia, garrafa, geladeira, tomada, bancada, lustre, lâmpada, sofá, laptop (modelo/prompts em models/, fora do git; backup das 29 em yoloe-29classes_backup.*). Classes adicionadas a pedido, sem teste dedicado de detection.
+
 ## 0.9.6 (2026-12-22)
 
 - Modo Orbit/Top-Down mostra a posicao atual da camera-drone em relacao ao modelo: pose do EKF (east/north/alt + yaw/pitch/roll) com eixos do corpo (AxesHelper), rotulo DRONE e linha ate o centro do modelo (alvo do Orbit); oculto no POV (onde a camera e o proprio drone). Em voo com telemetria o drone e sempre mostrado mesmo sem cena mapeada (barometro/giroscopio/bussola/fluxo via EKF): sem malha carregada o Orbit segue a pose (camera+alvo transladam juntos) e o Top-Down centra no drone. Bussola 3D que segue o drone em todos os eixos (anel cardinal N/E/S/W + agulha do rumo na altitude do drone) e mostrador de eixos no canto do painel 3D (tripe X/Y/Z projetado + vista TOPO/BAIXO/LADO/FRENTE), sem horizonte artificial no painel 3D.
