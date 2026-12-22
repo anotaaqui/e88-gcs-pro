@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "e88-gcs-pro"
-version = "0.35.0"
+version = "0.6.0"
 description = "E88 GCS Pro with Pose-Graph SLAM + Loop Closure, Point Cloud & Optional Mesh Faces, UDP Drone Camera, RTSP/IP Video Source, PS2 Mapping, Scenes & 3D POV Controls."
 requires-python = ">=3.10"
 dependencies = [

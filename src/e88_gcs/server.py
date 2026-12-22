@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import json
 import os
+import time
 from pathlib import Path
 from pydantic import BaseModel, Field
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
@@ -14,6 +16,7 @@ from .models import (
     Anchor,
     EkfConfigRequest,
     FlightMode,
+    FlowConfigRequest,
     MotorTestRequest,
     Ps2MappingConfig,
     RangeMeasurement,
@@ -29,6 +32,7 @@ from .vehicle_bridge import VehicleController
 from .db import GcsDatabase
 from .video_source import VideoSourceManager
 from .wifi_soop import FingerprintEntry, WifiAnchor, WifiBeacon, WifiSoopManager
+from .place_recognition import PlaceGallery
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 WEB_HTML = BASE_DIR / "web" / "e88_gcs_pro.html"
@@ -36,7 +40,7 @@ WEB_HTML = BASE_DIR / "web" / "e88_gcs_pro.html"
 DATA_DIR = Path(os.environ.get("E88_GCS_DATA_DIR", str(BASE_DIR / "data")))
 OTA_DIR = DATA_DIR / "ota"
 
-app = FastAPI(title="E88 GCS Pro Backend", version="0.5.0")
+app = FastAPI(title="E88 GCS Pro Backend", version="0.6.0")
 
 # Token opcional de LAN: se E88_GCS_TOKEN estiver definido, mutações exigem
 # header X-GCS-Token. Sem a variável, comportamento atual (LAN confiável).
@@ -52,6 +56,8 @@ async def _gcs_token_guard(request: Request, call_next):
 controller = VehicleController(data_dir=DATA_DIR)
 db = GcsDatabase(DATA_DIR / "e88_gcs.db")
 wifi_soop = WifiSoopManager(storage_path=DATA_DIR / "wifi_anchors.json")
+# Reconhecimento de localidade por CNN leve: galeria persistida de embeddings (cosseno, nunca imagem raw).
+place_gallery = PlaceGallery(DATA_DIR / "place_gallery")
 topology = TopologyBridgeManager()
 
 def _on_c3_serial_packet(pkt: dict[str, Any]) -> None:
@@ -87,6 +93,19 @@ if isinstance(_saved_trim, dict):
 _saved_mode = db.get_kv("soop_flight_mode")
 if _saved_mode in ("BASE_FUSION", "ESP32_SOOP_IMU", "SOOP_ONLY"):
     wifi_soop.flight_mode = _saved_mode  # type: ignore[assignment]
+_saved_nav = db.get_kv("nav_config")
+if isinstance(_saved_nav, dict):
+    controller.nav_wifi_enabled = bool(_saved_nav.get("wifi_reference", True))
+    controller.nav_visual_enabled = bool(_saved_nav.get("visual_reference", True))
+_saved_vision = db.get_kv("vision_config")
+if isinstance(_saved_vision, dict):
+    try:
+        controller.set_flow_config(
+            _saved_vision.get("flow_input_scale"),
+            _saved_vision.get("optical_flow_enabled"),
+        )
+    except Exception:
+        pass
 _saved_fps = db.get_kv("soop_fingerprints")
 if isinstance(_saved_fps, list) and _saved_fps and not wifi_soop.fingerprints:
     try:
@@ -163,9 +182,143 @@ async def _broadcast_json(payload: dict) -> None:
         ws_clients.discard(client)
 
 
+# ===== Barramento de eventos (SSE) + push de status/modelo: processamento no backend, sem polling =====
+_sse_clients: set[asyncio.Queue] = set()
+_main_loop: asyncio.AbstractEventLoop | None = None
+_event_seq: int = 0
+
+
+def _sse_format(event: str, data: dict) -> str:
+    return f"id: {_event_seq}\nevent: {event}\ndata: {json.dumps(data, ensure_ascii=False, default=str)}\n\n"
+
+
+def _sse_publish(event: str, data: dict) -> None:
+    """Envia evento para todos os clientes SSE (thread-safe: chamado de endpoints sync)."""
+    global _event_seq
+    _event_seq += 1
+    loop = _main_loop
+    if loop is None:
+        return
+    item = (event, data, _event_seq)
+    for q in list(_sse_clients):
+        try:
+            loop.call_soon_threadsafe(_sse_put_nowait, q, item)
+        except Exception:
+            pass
+
+
+def _sse_put_nowait(q: asyncio.Queue, item: tuple) -> None:
+    try:
+        if q.full():
+            try:
+                q.get_nowait()
+            except Exception:
+                pass
+        q.put_nowait(item)
+    except Exception:
+        pass
+
+
+def _ws_publish_threadsafe(payload: dict) -> None:
+    loop = _main_loop
+    if loop is None or not ws_clients:
+        return
+    try:
+        asyncio.run_coroutine_threadsafe(_broadcast_json(payload), loop)
+    except Exception:
+        pass
+
+
+def _snapshot_status() -> dict:
+    payload = controller.status_payload()
+    payload["udp"] = udp_receiver.status()
+    payload["video_source"] = video_source.status()
+    payload["wifi_soop"] = {
+        "mapping_active": bool(wifi_soop.mapping_active),
+        "fingerprints": len(wifi_soop.fingerprints),
+        "anchors": len(wifi_soop.anchors),
+        "last_solution_enu": wifi_soop.last_solution_enu,
+    }
+    payload["place"] = place_gallery.summary()
+    return payload
+
+
+def _model3d_payload() -> dict:
+    """Modelo 3D pronto p/ o POV sobreposto: âncoras em ENU (calculadas no backend) + contadores."""
+    from .geo import latlon_to_enu
+    ref_lat, ref_lon, ref_alt = controller.state.ref_lat, controller.state.ref_lon, controller.state.ref_alt or 0.0
+    anchors_enu: list[dict] = []
+    if ref_lat is not None and ref_lon is not None:
+        seen: set[str] = set()
+        for a in controller.anchors.anchors.values():
+            e, n, u = latlon_to_enu(a.lat, a.lon, a.z, ref_lat, ref_lon, ref_alt)
+            gid = str(a.id)
+            atype = getattr(a.anchor_type, "value", str(a.anchor_type))
+            anchors_enu.append({"id": gid, "type": atype, "wifi": atype.upper() == "WIFI",
+                                "enu": [round(e, 3), round(n, 3), round(u, 3)]})
+            seen.add(gid)
+        for w in wifi_soop.anchors.values():
+            gid = f"WIFI-{w.bssid.replace(':', '')[-6:]}"
+            if gid in seen:
+                continue
+            e, n, u = latlon_to_enu(w.lat, w.lon, w.z, ref_lat, ref_lon, ref_alt)
+            anchors_enu.append({"id": gid, "bssid": w.bssid, "ssid": w.ssid, "type": "WIFI", "wifi": True,
+                                "enu": [round(e, 3), round(n, 3), round(u, 3)]})
+    ekf_snap = controller.ekf.snapshot()
+    return {
+        "ref": ({"lat": ref_lat, "lon": ref_lon, "alt_m": ref_alt} if ref_lat is not None else None),
+        "pose_enu": {"east_m": ekf_snap["east_m"], "north_m": ekf_snap["north_m"], "alt_m": ekf_snap["alt_m"],
+                     "yaw_deg": ekf_snap["yaw_deg"], "roll_deg": ekf_snap["roll_deg"], "pitch_deg": ekf_snap["pitch_deg"]},
+        "anchors_enu": anchors_enu,
+        "anchors_total": len(anchors_enu),
+        "wifi_anchors": len(wifi_soop.anchors),
+        "cloud_seq": controller.slam._cloud_seq,
+        "cloud_total": len(controller.slam.cloud),
+        "mesh_rev": controller.slam._mesh_rev,
+        "cells": len(controller.mapper.grid),
+        "active_scene": controller.state.active_scene,
+        "nav": controller.status_payload().get("nav"),
+    }
+
+
+def _emit_event(kind: str, data: dict, ws_payload: dict | None = None) -> None:
+    """Publica evento no SSE e (opcional) no WebSocket."""
+    _sse_publish(kind, data)
+    if ws_payload is not None:
+        _ws_publish_threadsafe(ws_payload)
+
+
+def _status_signature(payload: dict) -> str:
+    return json.dumps(payload, sort_keys=True, default=str)
+
+
+async def _status_ticker() -> None:
+    """Push periódico via SSE/WS só quando algo muda (substitui o polling de 2s do frontend)."""
+    last_status_sig = ""
+    last_model_sig = ""
+    while True:
+        await asyncio.sleep(0.6)
+        try:
+            status = _snapshot_status()
+            sig = _status_signature(status)
+            if sig != last_status_sig:
+                last_status_sig = sig
+                _sse_publish("status", status)
+                if ws_clients:
+                    await _broadcast_json({"type": "status", "status": status})
+            model = _model3d_payload()
+            msig = _status_signature(model)
+            if msig != last_model_sig:
+                last_model_sig = msig
+                _sse_publish("model", model)
+        except Exception:
+            pass
+
+
 async def _on_udp_telemetry(frame: TelemetryFrame, addr: tuple[str, int]) -> None:
     status = controller.ingest_telemetry(frame)
     _maybe_persist_dynamic()
+    _sse_publish("status", _snapshot_status())
     await _broadcast_json({"type": "status", "source": f"udp://{addr[0]}:{addr[1]}", "status": status})
 
 
@@ -247,6 +400,9 @@ def _maybe_persist_dynamic(force: bool = False) -> None:
 
 @app.on_event("startup")
 async def on_startup() -> None:
+    global _main_loop
+    _main_loop = asyncio.get_running_loop()
+    asyncio.create_task(_status_ticker())
     host = os.getenv("E88_UDP_HOST", "0.0.0.0")
     port = int(os.getenv("E88_UDP_PORT", "8888"))
     await udp_receiver.start(host=host, port=port)
@@ -274,10 +430,193 @@ def index() -> FileResponse:
 
 @app.get("/api/status")
 def get_status() -> dict:
-    payload = controller.status_payload()
-    payload["udp"] = udp_receiver.status()
-    payload["video_source"] = video_source.status()
-    return payload
+    return _snapshot_status()
+
+
+@app.get("/api/model3d")
+def api_model3d() -> dict:
+    """Modelo 3D para o POV sobreposto: âncoras em ENU calculadas no backend + contadores do mapa."""
+    return {"ok": True, **_model3d_payload()}
+
+
+@app.get("/api/events/stream")
+async def api_events_stream(request: Request) -> StreamingResponse:
+    """SSE: status, modelo 3D, mapa, reconhecimento, hold e wifi_soop empurrados pelo backend."""
+    queue: asyncio.Queue = asyncio.Queue(maxsize=80)
+    _sse_clients.add(queue)
+
+    async def gen():
+        try:
+            yield _sse_format("status", _snapshot_status())
+            yield _sse_format("model", _model3d_payload())
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    event, data, eid = await asyncio.wait_for(queue.get(), timeout=10.0)
+                    yield f"id: {eid}\nevent: {event}\ndata: {json.dumps(data, ensure_ascii=False, default=str)}\n\n"
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+        finally:
+            _sse_clients.discard(queue)
+
+    return StreamingResponse(
+        gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache, no-transform", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.get("/api/vision/config")
+def api_vision_config_get() -> dict:
+    return {"ok": True, **controller.status_payload().get("vision", {}),
+            "usage": "fluxo_otico_mapeamento_referencia_geolocalizacao"}
+
+
+@app.post("/api/vision/config")
+def api_vision_config_set(req: FlowConfigRequest) -> dict:
+    """Escala da entrada do fluxo óptico (reduz o frame p/ performance) e fluxo óptico opcional."""
+    cfg = controller.set_flow_config(req.input_scale, req.optical_flow_enabled)
+    db.set_kv("vision_config", {
+        "flow_input_scale": cfg["flow_input_scale"],
+        "optical_flow_enabled": cfg["optical_flow_enabled"],
+    })
+    sent = udp_receiver.send_to_drone({
+        "cmd": "vision_config",
+        "flow_input_scale": cfg["flow_input_scale"],
+        "optical_flow_enabled": cfg["optical_flow_enabled"],
+    })
+    _emit_event("vision_config", cfg, {"type": "vision_config", **cfg, "sent_to_drone": bool(sent)})
+    return {"ok": True, **cfg, **_link(sent)}
+
+
+# ===== Reconhecimento de localidade por similaridade de EMBEDDINGS (CNN leve, cosseno) =====
+class PlaceCaptureRequest(BaseModel):
+    scene: str | None = None
+    name: str | None = None
+    image_b64: str | None = None
+
+
+class PlaceRecognizeRequest(BaseModel):
+    scene: str | None = None
+    image_b64: str | None = None
+    top_k: int = Field(5, ge=1, le=20)
+    # Cosseno sobre embeddings centralizados: 0.50 aceita a mesma cena (0.62-0.82) e rejeita ~93% das desconhecidas.
+    min_score: float = Field(0.5, ge=0.0, le=1.0)
+    fuse: bool = True
+
+
+_last_place_frame_ts: float = 0.0
+
+
+def _latest_frame_bytes() -> bytes | None:
+    return udp_receiver.latest_jpeg
+
+
+def _pose_meta_for_place() -> dict:
+    from .geo import enu_to_latlon
+    snap = controller.ekf.snapshot()
+    lat = lon = None
+    if controller.state.ref_lat is not None and controller.state.ref_lon is not None:
+        lat, lon, _ = enu_to_latlon(float(snap["east_m"]), float(snap["north_m"]), float(snap["alt_m"]),
+                                    float(controller.state.ref_lat), float(controller.state.ref_lon),
+                                    float(controller.state.ref_alt or 0.0))
+    return {"pose_enu": [float(snap["east_m"]), float(snap["north_m"]), float(snap["alt_m"])],
+            "lat": round(lat, 7) if lat is not None else None,
+            "lon": round(lon, 7) if lon is not None else None,
+            "yaw_deg": float(snap["yaw_deg"])}
+
+
+def _fuse_visual_place(result: dict, weight_scale: bool = True) -> dict:
+    """Soma a pose do reconhecimento visual (CNN) ao Kalman dos sensores, se habilitado."""
+    result["fused_pose"] = None
+    if not (result.get("matched") and result.get("pose_enu") and controller.nav_visual_enabled):
+        return result
+    snap = controller.ekf.snapshot()
+    sim = max(0.05, min(1.0, float(result.get("similarity", 0.5))))
+    wv = max(0.2, min(0.75, 0.55 * sim + 0.2)) if weight_scale else 0.6
+    vp = result["pose_enu"]
+    fe = wv * float(vp[0]) + (1.0 - wv) * float(snap["east_m"])
+    fn = wv * float(vp[1]) + (1.0 - wv) * float(snap["north_m"])
+    fu = float(vp[2]) if len(vp) > 2 else float(snap["alt_m"])
+    cov = max(0.8, (1.0 - sim) * 6.0 + 1.0)
+    controller.ekf.set_position_enu(fe, fn, fu, cov=cov)
+    controller.dynamic_dirty = True
+    result["fused_pose"] = {"east_m": round(fe, 3), "north_m": round(fn, 3), "up_m": round(fu, 3),
+                            "cov": round(cov, 2), "weight": round(wv, 3), "source": "visual_place_cnn"}
+    return result
+
+
+@app.get("/api/place/status")
+def api_place_status() -> dict:
+    return {"ok": True, **place_gallery.status_full(),
+            "visual_reference": bool(controller.nav_visual_enabled),
+            "comparison": "cosine_embeddings_only"}
+
+
+@app.get("/api/place/gallery")
+def api_place_gallery(scene: str | None = None) -> dict:
+    entries = place_gallery.list_entries(scene)
+    return {"ok": True, "count": len(entries), "entries": entries, "summary": place_gallery.summary()}
+
+
+@app.post("/api/place/capture")
+def api_place_capture(req: PlaceCaptureRequest) -> dict:
+    """Persiste um snapshot do mapeamento: embedding CNN + pose/ângulo (imagem só como referência)."""
+    scene = (req.scene or controller.state.active_scene or "mapeamento").strip()
+    meta = _pose_meta_for_place()
+    frame = _latest_frame_bytes()
+    entry = place_gallery.add(
+        scene, image_b64=req.image_b64, image_bytes=(None if req.image_b64 else frame),
+        pose_enu=meta["pose_enu"], lat=meta["lat"], lon=meta["lon"], yaw_deg=meta["yaw_deg"],
+        source="mapping" if controller.mapping_active else "snapshot", name=req.name,
+    )
+    if entry is None:
+        raise HTTPException(status_code=422, detail="Sem imagem: envie image_b64 ou gere um frame da câmera (UDP/RTSP).")
+    summary = place_gallery.summary()
+    _emit_event("place", {"action": "capture", "entry": entry, "summary": summary},
+                {"type": "place", "action": "capture", "entry": entry, "summary": summary})
+    return {"ok": True, "entry": entry, "summary": summary}
+
+
+@app.post("/api/place/recognize")
+def api_place_recognize(req: PlaceRecognizeRequest) -> dict:
+    """Compara o embedding do frame (cosseno) com a galeria e devolve a pose do lugar conhecido."""
+    scene = req.scene or controller.state.active_scene or None
+    frame = None if req.image_b64 else _latest_frame_bytes()
+    if frame is None and not req.image_b64:
+        raise HTTPException(status_code=422, detail="Sem imagem: envie image_b64 ou gere um frame da câmera (UDP/RTSP).")
+    result = place_gallery.recognize(None, image_b64=req.image_b64, image_bytes=frame,
+                                     scene=scene, top_k=req.top_k, min_score=req.min_score)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Galeria visual vazia para a cena (mapeie/capture imagens primeiro).")
+    if req.fuse:
+        result = _fuse_visual_place(result)
+    result["ok"] = True
+    result["ekf"] = controller.ekf.snapshot()
+    _emit_event("place", {"action": "recognize", "result": result},
+                {"type": "place", "action": "recognize", "result": result})
+    return result
+
+
+@app.delete("/api/place/gallery/{entry_id}")
+def api_place_gallery_delete(entry_id: str, scene: str | None = None) -> dict:
+    scene_name = scene or controller.state.active_scene or "mapeamento"
+    removed = place_gallery.remove(scene_name, entry_id)
+    return {"ok": removed, "summary": place_gallery.summary()}
+
+
+@app.get("/api/place/image/{scene}/{entry_id}")
+def api_place_image(scene: str, entry_id: str) -> FileResponse:
+    slug = place_gallery._slug(scene)
+    candidates = list((place_gallery.root / slug).glob(f"{entry_id}.*"))
+    if not candidates:
+        for p in place_gallery.root.glob(f"*/{entry_id}.*"):
+            candidates.append(p)
+            break
+    if not candidates:
+        raise HTTPException(status_code=404, detail="Imagem não encontrada")
+    return FileResponse(candidates[0], media_type="image/jpeg")
 
 
 @app.get("/api/udp/status")
@@ -337,9 +676,93 @@ def api_rc(req: RcSetpoint) -> dict:
 
 @app.post("/api/scan/step")
 def api_scan_step(req: StepScanConfig) -> dict:
+    """Mapear: gira em passos de graus (varredura) — SLAM só para construir o cenário 3D."""
     res = controller.trigger_step_scan(req)
     sent = udp_receiver.send_to_drone({"cmd": "scan_step", **req.model_dump()})
-    return {**res, **_link(sent)}
+    return {**res, "purpose": "mapping", **_link(sent)}
+
+
+class NavConfigRequest(BaseModel):
+    wifi_reference: bool | None = None
+    visual_reference: bool | None = None
+
+
+@app.get("/api/nav/config")
+def api_nav_config() -> dict:
+    return {
+        "ok": True,
+        "sensor_kalman": True,
+        "wifi_reference": bool(controller.nav_wifi_enabled),
+        "visual_reference": bool(controller.nav_visual_enabled),
+        "sources": controller.status_payload()["nav"]["sources"],
+        "visual_slam_navigation": False,
+    }
+
+
+@app.post("/api/nav/config")
+def api_nav_config_set(req: NavConfigRequest) -> dict:
+    """Fontes opcionais de referência na navegação: RSSI Wi-Fi e reconhecimento visual CNN."""
+    if req.wifi_reference is not None:
+        controller.set_nav_wifi(req.wifi_reference)
+    if req.visual_reference is not None:
+        controller.set_nav_visual(req.visual_reference)
+    db.set_kv("nav_config", {"wifi_reference": controller.nav_wifi_enabled,
+                             "visual_reference": controller.nav_visual_enabled})
+    out = {"ok": True, "sensor_kalman": True,
+           "wifi_reference": bool(controller.nav_wifi_enabled),
+           "visual_reference": bool(controller.nav_visual_enabled),
+           "sources": controller.status_payload()["nav"]["sources"],
+           "visual_slam_navigation": False}
+    _emit_event("nav_config", out, {"type": "nav_config", **out})
+    return out
+
+
+@app.get("/api/anchors")
+def api_anchors_list() -> dict:
+    return {"anchors": [a.model_dump(mode="json") for a in controller.anchors.anchors.values()]}
+
+
+@app.post("/api/recognize/start")
+def api_recognize_start(req: StepScanConfig) -> dict:
+    """Reconhecimento: varredura em graus + sensores + fingerprint Wi-Fi p/ localizar em cena conhecida."""
+    rec = controller.start_recognition(req)
+    sent = udp_receiver.send_to_drone({"cmd": "scan_step", **req.model_dump(), "purpose": "recognition"})
+    out = {"ok": True, **rec, **_link(sent)}
+    _emit_event("recognition", out, {"type": "recognition", **out})
+    return out
+
+
+@app.post("/api/recognize/stop")
+def api_recognize_stop() -> dict:
+    last = controller.stop_recognition()
+    sent = udp_receiver.send_to_drone({"cmd": "scan_stop"})
+    out = {"ok": True, "recognition": last, **_link(sent)}
+    _emit_event("recognition", out, {"type": "recognition", **out})
+    return out
+
+
+@app.post("/api/hold/map")
+def api_hold_map(req: StepScanConfig) -> dict:
+    """Hold para mapear e encontrar âncoras: paira, gira em graus, grava fingerprint e estima APs."""
+    wifi_soop.mapping_active = True
+    controller.set_mapping_active(True)
+    hold = controller.start_hold_map(req)
+    sent_hold = udp_receiver.send_to_drone({"cmd": "hold"})
+    sent_scan = udp_receiver.send_to_drone({"cmd": "scan_step", **req.model_dump(), "purpose": "hold_map"})
+    out = {"ok": True, **hold, "mapping_active": True, **_link(bool(sent_hold or sent_scan))}
+    _emit_event("hold", out, {"type": "hold", **out})
+    return out
+
+
+@app.post("/api/hold/stop")
+def api_hold_stop() -> dict:
+    last = controller.stop_hold_map()
+    wifi_soop.mapping_active = False
+    controller.set_mapping_active(False)
+    sent = udp_receiver.send_to_drone({"cmd": "scan_stop"})
+    out = {"ok": True, "hold": last, "mapping_active": False, **_link(sent)}
+    _emit_event("hold", out, {"type": "hold", **out})
+    return out
 
 
 @app.get("/api/ps2/mapping")
@@ -361,7 +784,10 @@ def api_scenes_list() -> dict:
 
 @app.post("/api/scenes/save")
 def api_scenes_save(req: SceneSaveRequest) -> dict:
-    return controller.save_current_scene(req.name)
+    fps = [f.model_dump(mode="json") for f in wifi_soop.fingerprints[-250:]]
+    out = controller.save_current_scene(req.name, fingerprints=fps)
+    _sse_publish("model", _model3d_payload())
+    return out
 
 
 @app.post("/api/scenes/load")
@@ -369,6 +795,14 @@ def api_scenes_load(req: SceneLoadRequest) -> dict:
     res = controller.load_and_localize_scene(req.name, ranges=req.ranges or None)
     if res is None:
         raise HTTPException(status_code=404, detail="Scene not found")
+    scene_doc = controller.scenes.load_scene(req.name) or {}
+    scene_fps = scene_doc.get("fingerprints") or []
+    if scene_fps:
+        try:
+            wifi_soop.fingerprints = [FingerprintEntry(**f) for f in scene_fps]
+            res["fingerprints_loaded"] = len(wifi_soop.fingerprints)
+        except Exception:
+            res["fingerprints_loaded"] = 0
     if controller.state.ref_lat is not None and controller.state.ref_lon is not None:
         _persist_manual_location(
             controller.state.ref_lat, controller.state.ref_lon,
@@ -377,6 +811,7 @@ def api_scenes_load(req: SceneLoadRequest) -> dict:
     _maybe_persist_dynamic(force=True)
     res["persisted_dynamic_state"] = True
     udp_receiver.send_to_drone({"cmd": "anchors", "anchors": [a.model_dump(mode="json") for a in controller.anchors.anchors.values()]})
+    _sse_publish("model", _model3d_payload())
     return res
 
 
@@ -384,6 +819,7 @@ def api_scenes_load(req: SceneLoadRequest) -> dict:
 def api_anchors(req: AnchorsUploadRequest) -> dict:
     count = controller.anchors.upsert_many(req.anchors)
     udp_receiver.send_to_drone({"cmd": "anchors", "anchors": [a.model_dump(mode="json") for a in req.anchors]})
+    _sse_publish("model", _model3d_payload())
     return {"count": count}
 
 
@@ -391,6 +827,7 @@ def api_anchors(req: AnchorsUploadRequest) -> dict:
 def api_delete_anchor(anchor_id: str) -> dict:
     if not controller.anchors.remove(anchor_id):
         raise HTTPException(status_code=404, detail="Anchor not found")
+    _sse_publish("model", _model3d_payload())
     return {"removed": anchor_id}
 
 
@@ -557,6 +994,7 @@ def api_wifi_anchors_upsert(payload: WifiAnchor) -> dict:
     db.upsert_wifi_anchor(saved.model_dump(mode="json"))
     # Also register in AnchorManager as WIFI anchor so EKF / trilateration can use it
     controller.anchors.upsert_many(wifi_soop.to_generic_anchors())
+    _sse_publish("model", _model3d_payload())
     return {"ok": True, "anchor": saved.model_dump(mode="json"), "count": len(wifi_soop.anchors)}
 
 
@@ -567,6 +1005,7 @@ def api_wifi_anchors_delete(bssid: str) -> dict:
     db.delete_wifi_anchor(norm)
     generic_id = f"WIFI-{norm.replace(':', '')[-6:]}"
     controller.anchors.remove(generic_id)
+    _sse_publish("model", _model3d_payload())
     return {"ok": removed, "count": len(wifi_soop.anchors)}
 
 
@@ -584,11 +1023,73 @@ async def api_wifi_scan_ingest(payload: dict) -> dict:
     ref_lat = float(_ref_lat)
     ref_lon = float(_ref_lon)
     ref_alt = float(payload.get("ref_alt", controller.state.ref_alt))
-    result = wifi_soop.process_scan(beacons, ref_lat, ref_lon, ref_alt)
-    if result.get("solution_enu") and payload.get("fuse_ekf", True):
+    snap = controller.ekf.snapshot()
+    # Pose atual (sensores/Kalman) para gravar fingerprints e reconhecer o cenário no lugar certo.
+    result = wifi_soop.process_scan(
+        beacons, ref_lat, ref_lon, ref_alt,
+        initial_enu=(float(snap["east_m"]), float(snap["north_m"])),
+        yaw_deg=float(snap["yaw_deg"]),
+    )
+    wifi_nav = bool(controller.nav_wifi_enabled)
+    fused = False
+    # Kalman de RSSI/âncoras Wi-Fi só funde quando a referência Wi-Fi está LIGADA (opcional).
+    if wifi_nav and result.get("solution_enu") and payload.get("fuse_ekf", True):
         sol = result["solution_enu"]
-        controller.ekf.set_position_enu(sol["east_m"], sol["north_m"], controller.ekf.x[5], cov=max(1.5, sol.get("residual_m", 2.5)))
+        controller.ekf.set_position_enu(sol["east_m"], sol["north_m"], controller.ekf.x[5],
+                                        cov=max(1.5, sol.get("residual_m", 2.5)))
+        fused = True
+    result["wifi_nav_fused"] = fused
+    result["wifi_reference"] = wifi_nav
+
+    # Mapeamento: cada frame novo da câmera vira um snapshot da cena (embedding CNN + pose/ângulo).
+    global _last_place_frame_ts
+    if controller.mapping_active and udp_receiver.latest_jpeg and udp_receiver.latest_frame_ts != _last_place_frame_ts:
+        _last_place_frame_ts = udp_receiver.latest_frame_ts
+        try:
+            meta = _pose_meta_for_place()
+            scene_now = controller.state.active_scene or "mapeamento"
+            ent = place_gallery.add(
+                scene_now, image_bytes=udp_receiver.latest_jpeg,
+                pose_enu=meta["pose_enu"], lat=meta["lat"], lon=meta["lon"],
+                yaw_deg=meta["yaw_deg"], source="mapping",
+            )
+            if ent is not None:
+                result["place_capture"] = ent
+        except Exception:
+            pass
+
+    rssi_vec = {wifi_soop._norm_bssid(b.bssid): float(b.rssi_dbm) for b in beacons}
+    # Reconhecimento em andamento: sensores (EKF) + fingerprint Wi-Fi + CNN visual do lugar.
+    if controller.state.recognition and controller.state.recognition.get("active"):
+        match = controller.scenes.recognize(rssi_vec)
+        vmatch = None
+        try:
+            if udp_receiver.latest_jpeg:
+                vmatch = place_gallery.recognize(
+                    image_bytes=udp_receiver.latest_jpeg,
+                    scene=controller.state.active_scene or None, top_k=4,
+                )
+        except Exception:
+            vmatch = None
+        result["recognition"] = controller.note_recognition_scan(rssi_vec, match, vmatch)
+    # Hold para mapear/encontrar âncoras em andamento.
+    hold_upd = controller.note_hold_scan(result.get("mapping"))
+    if hold_upd:
+        result["hold"] = hold_upd
+
+    # Persistência dos fingerprints/âncoras estimadas durante mapeamento/hold.
+    mapping = result.get("mapping") or {}
+    if mapping:
+        for est in mapping.get("estimated_bssids", []) or []:
+            anc = wifi_soop.anchors.get(est["bssid"])
+            if anc is not None:
+                db.upsert_wifi_anchor(anc.model_dump(mode="json"))
+        controller.anchors.upsert_many(wifi_soop.to_generic_anchors())
+        db.set_kv("soop_fingerprints", [f.model_dump(mode="json") for f in wifi_soop.fingerprints[-250:]])
+
     await _broadcast_json({"type": "wifi_soop", **result})
+    _sse_publish("wifi_soop", result)
+    _sse_publish("model", _model3d_payload())
     return {"ok": True, **result}
 
 
@@ -631,7 +1132,11 @@ def api_wifi_mode_set(payload: dict) -> dict:
 def api_wifi_mapping_toggle(payload: dict | None = None) -> dict:
     active = bool((payload or {}).get("active", not wifi_soop.mapping_active))
     wifi_soop.mapping_active = active
-    return {"ok": True, "mapping_active": active}
+    # Sessão de mapeamento: fluxo óptico + SLAM visual + fingerprints/âncoras Wi-Fi.
+    controller.set_mapping_active(active)
+    out = {"ok": True, "mapping_active": active, "mapping_session": controller.mapping_active}
+    _emit_event("mapping", out, {"type": "mapping", **out})
+    return out
 
 
 @app.post("/api/wifi/mapping/observe")

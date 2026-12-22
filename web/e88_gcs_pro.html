@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>E88 GCS PRO v49 — Missão Autônoma 2D/3D, SLAM & UDP</title>
+  <title>E88 GCS PRO v49 — Mapeamento 3D, Wi-Fi & Sensores</title>
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
   <script type="importmap">
   {
@@ -238,7 +238,7 @@
     <span id="linkPill" class="pill err">NO LINK</span>
     <span id="armPill" class="pill">DISARMED</span>
     <span id="modePill" class="pill">IDLE</span>
-    <span id="slamPill" class="pill">SLAM: 0KF/0L/0P</span>
+    <span id="slamPill" class="pill" title="SLAM usado apenas para mapeamento 3D (nuvem/faces). Navegação = Kalman de sensores + âncoras/RSSI Wi-Fi (opcional).">MAPA 3D: 0KF/0P</span>
     <input id="wsUrl" style="width:190px" value="" placeholder="ws://host:8080/ws/telemetry" />
     <input id="apiUrl" style="width:140px" value="" placeholder="http://host:8080" />
     <input id="udpPort" type="number" style="width:72px" value="8888" title="Porta UDP do drone" />
@@ -312,6 +312,7 @@
             <div class="panel-tools">
               <button id="btnToggleCloud" class="ok">Nuvem</button>
               <button id="btnToggleFaces">Faces</button>
+              <button id="btnPovModel" class="primary" title="POV da câmera do drone com sobreposição do modelo 3D rastreado (cena mapeada)">POV + Modelo</button>
               <select id="camNavMode">
                 <option value="orbit">Orbit 3D</option>
                 <option value="pov">POV Lock</option>
@@ -326,6 +327,7 @@
           <div class="panel-bd">
             <img id="povDroneCam" alt="Câmera UDP do Drone" style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover;pointer-events:none;opacity:0.40" />
             <canvas id="povThree" class="fill" style="position:relative;z-index:2"></canvas>
+            <div id="povHud" style="position:absolute;left:8px;top:8px;z-index:3;pointer-events:none;background:rgba(8,12,18,.72);color:#7ef0d4;font-size:11px;font-family:ui-monospace,Consolas,monospace;padding:5px 8px;border-radius:6px;border:1px solid rgba(126,240,212,.35)">POV câmera + modelo rastreado: aguardando cena mapeada</div>
           </div>
           <div class="mission-bar">
             <button id="btnMission3dPick" class="primary">+ WP 3D (Clique)</button>
@@ -399,7 +401,7 @@
           <button id="btnUseLastWp" title="Copia coordenadas do último waypoint para Lat/Lon">WP→Origem</button>
           <button id="btnClearOrigin">Limpar</button>
           <button id="btnAutoOrigin" class="ok" title="Fixa automaticamente a origem no primeiro clique se não houver origem">Auto-Origem: ON</button>
-          <button id="btnStepScan">Varredura Giro (H)</button>
+          <button id="btnStepScan">Mapear: giro em graus (H)</button>
         </div>
         <div id="wpList" class="wp-list"><div style="color:#64748b">Nenhum waypoint na missão.</div></div>
         <div class="grid2">
@@ -464,6 +466,22 @@
         <div id="tab-fw" class="tab-pane">
           <button id="btnEkfApply">Aplicar EKF</button>
           <button id="btnFwReboot" class="err">Reboot FW</button>
+          <div class="grid2" style="margin-top:6px">
+            <label style="font-size:10px;color:#94a3b8;display:flex;align-items:center;gap:4px">
+              <input id="flowOpticalOn" type="checkbox" checked /> Fluxo óptico no mapeamento (opcional)
+            </label>
+            <label>Escala da entrada
+              <select id="flowInputScale">
+                <option value="100">100%</option>
+                <option value="75">75%</option>
+                <option value="50">50% (metade)</option>
+                <option value="33">33%</option>
+                <option value="25">25%</option>
+              </select>
+            </label>
+          </div>
+          <button id="btnApplyVisionCfg" class="primary">Aplicar visão / fluxo óptico</button>
+          <div id="visionCfgInfo" class="kv" style="margin-top:4px"><div class="k">Visão</div><div class="v">--</div></div>
         </div>
       </div>
     
@@ -491,7 +509,7 @@
         
         <div class="grid2" style="margin-top:4px">
           <select id="soopFlightMode" title="Modo de navegação autônoma SoOP">
-            <option value="BASE_FUSION">Drone ESP32-S3: Base + Visual + SoOP</option>
+            <option value="BASE_FUSION">Drone ESP32-S3: Base + Sensores + SoOP</option>
             <option value="ESP32_SOOP_IMU">Drone ESP32-S3: Sensores + SoOP</option>
             <option value="SOOP_ONLY">Drone ESP32-S3: SoOP Puro (Wi-Fi)</option>
           </select>
@@ -506,6 +524,42 @@
 
         <div id="wifiSoopList" class="wp-list" style="max-height:110px;margin-top:5px"></div>
         <div id="wifiSoopSol" style="font-size:10px;color:#f5c04e;margin-top:4px">SoOP: aguardando varredura RSSI...</div>
+      </div>
+
+      <div class="panel card" id="boxMapNav" data-title="Mapear, Reconhecer & Âncoras (Wi-Fi + Sensores)">
+        <div class="panel-title">Mapear, Reconhecer &amp; Âncoras</div>
+        <div class="grid2">
+          <label>Passo do giro (°)
+            <select id="scanStepDeg">
+              <option value="15">15°</option>
+              <option value="22.5">22,5°</option>
+              <option value="30">30°</option>
+              <option value="45" selected>45°</option>
+              <option value="60">60°</option>
+              <option value="90">90°</option>
+              <option value="180">180°</option>
+            </select>
+          </label>
+          <label>Dwell (ms) <input id="scanDwellMs" type="number" min="50" max="5000" step="50" value="350" /></label>
+        </div>
+        <label style="font-size:10px;color:#94a3b8;display:flex;align-items:center;gap:4px;margin-top:4px">
+          <input id="navWifiRef" type="checkbox" checked /> Wi-Fi como referência na navegação (Kalman RSSI opcional)
+        </label>
+        <label style="font-size:10px;color:#94a3b8;display:flex;align-items:center;gap:4px;margin-top:2px">
+          <input id="navVisRef" type="checkbox" checked /> Reconhecimento visual (CNN) na navegação — cosseno de embeddings
+        </label>
+        <div class="grid2" style="margin-top:4px">
+          <button id="btnMapSweep" class="primary" title="Gira em passos de graus e grava fingerprint/âncoras Wi-Fi">Mapear (girar em graus)</button>
+          <button id="btnRecognize" class="ok" title="Varredura em graus + sensores + fingerprint Wi-Fi + CNN visual p/ localizar em cena conhecida">Reconhecer cenário</button>
+          <button id="btnHoldMap" class="primary" title="Paira (hold), gira em graus, grava fingerprint e encontra/estima âncoras">Hold: mapear + âncoras</button>
+          <button id="btnHoldStop" class="warn">Parar hold</button>
+          <button id="btnRecognizeStop" class="warn">Parar reconhecimento</button>
+          <button id="btnPovModel2" class="ok">POV + modelo</button>
+          <button id="btnPlaceCapture" title="Persiste imagem do local: embedding CNN + pose/ângulo da cena">Capturar local (CNN)</button>
+          <button id="btnPlaceRecognize" class="ok" title="Compara o embedding do frame atual com a galeria da cena (cosseno) e soma a pose ao Kalman">Reconhecer por imagem</button>
+        </div>
+        <div id="mapNavInfo" class="kv" style="margin-top:4px"><div class="k">Reconhecimento / Hold</div><div class="v">aguardando</div></div>
+        <div id="placeInfo" class="kv" style="margin-top:4px"><div class="k">Localidade (CNN · cosseno)</div><div class="v">galeria vazia</div></div>
       </div>
     </aside>
   </main>
@@ -543,6 +597,11 @@
       autoOrigin: true,
       showCloud: true,
       showFaces: false,
+      ekfPose: null,
+      activeScene: null,
+      wifiNav: true,
+      recognition: null,
+      hold: null,
     };
 
     // ===== Workspace de janelas: arrastar (título), redimensionar (canto),
@@ -559,6 +618,7 @@
       boxMission: { x: .616, y: .58, w: .190, h: .42 },
       boxTabs: { x: .813, y: 0, w: .187, h: .38 },
       boxWifi: { x: .813, y: .39, w: .187, h: .35 },
+      boxMapNav: { x: .813, y: .75, w: .187, h: .25 },
       boxPs2: { x: .20, y: .08, w: .58, h: .80, collapsed: true },
     };
     let winZ = 10;
@@ -734,7 +794,7 @@
     function winInit() {
       const ws = document.querySelector('.workspace');
       if (!ws) return;
-      const ids = ['boxInstruments', 'boxScenes', 'boxAnchors', 'box3d', 'boxMap', 'boxGrid', 'boxConsole', 'boxMission', 'boxTabs', 'boxWifi', 'boxPs2'];
+      const ids = ['boxInstruments', 'boxScenes', 'boxAnchors', 'box3d', 'boxMap', 'boxGrid', 'boxConsole', 'boxMission', 'boxTabs', 'boxWifi', 'boxMapNav', 'boxPs2'];
       for (const id of ids) {
         const p = $(id);
         if (!p) continue;
@@ -809,12 +869,53 @@
     const dirLight = new THREE.DirectionalLight(0xffffff, 1.0);
     dirLight.position.set(8, 16, 10);
     scene3d.add(dirLight);
-    scene3d.add(new THREE.GridHelper(40, 40, 0x3d4754, 0x232a31));
+    const gridHelper3d = new THREE.GridHelper(40, 40, 0x3d4754, 0x232a31);
+    scene3d.add(gridHelper3d);
 
     const route3dGroup = new THREE.Group();
     scene3d.add(route3dGroup);
+    const anchor3dGroup = new THREE.Group();
+    scene3d.add(anchor3dGroup);
     let cloudPointsObj = null;
     let meshSurfaceObj = null;
+
+    // Âncoras no 3D (modelo rastreado): backend já entrega ENU (/api/model3d) — front só desenha.
+    let lastModel3d = null;
+    function applyModel3d(model) {
+      if (!model) return;
+      lastModel3d = model;
+      const anchors = model.anchors_enu || [];
+      while (anchor3dGroup.children.length) {
+        const o = anchor3dGroup.children.pop();
+        o.geometry?.dispose?.(); o.material?.dispose?.();
+      }
+      for (const a of anchors) {
+        const enu = a.enu || [0, 0, 0];
+        const geo = new THREE.OctahedronGeometry(a.wifi ? 0.22 : 0.28, 0);
+        const mat = new THREE.MeshBasicMaterial({ color: a.wifi ? 0x38bdf8 : 0xf0a500, transparent: true, opacity: 0.92 });
+        const m = new THREE.Mesh(geo, mat);
+        m.position.set(Number(enu[0]) || 0, (Number(enu[2]) || 0) + 0.25, -(Number(enu[1]) || 0));
+        anchor3dGroup.add(m);
+      }
+      if (model.active_scene) state.activeScene = model.active_scene;
+      updatePovHud(model);
+    }
+    function refreshAnchors3d() {
+      return fetch(`${apiBase()}/api/model3d`).then(r => r.ok ? r.json() : null)
+        .then(m => { if (m) applyModel3d(m); return (m && m.anchors_total) || 0; }).catch(() => 0);
+    }
+    function updatePovHud(model) {
+      const el = $('povHud');
+      if (!el) return;
+      const m = model || lastModel3d || {};
+      const mode = $('camNavMode')?.value || 'orbit';
+      const scene = state.activeScene || m.active_scene || '(sem cena carregada)';
+      const rec = state.recognition || {};
+      const extra = rec.active ? ` · RECONHECENDO ${rec.steps_done || 0}/${rec.steps_total || 0}${rec.scene ? ' → ' + rec.scene : ''}`
+        : (rec.scene ? ` · reconhecido: ${rec.scene}` : '');
+      el.textContent = (mode === 'pov' ? 'POV câmera + modelo rastreado' : 'Modelo rastreado (use POV + Modelo)')
+        + `: ${scene} · ${m.cloud_total ?? 0} pts · células ${m.cells ?? 0} · âncoras ${m.anchors_total ?? 0} (Wi-Fi ${m.wifi_anchors ?? 0})` + extra;
+    }
 
     function syncSizes() {
       const bd3d = povCanvas.parentElement;
@@ -1352,7 +1453,10 @@
       $('modePill').textContent = st.mode || 'IDLE';
       state.linkOk = !!st.connected && !st.stale;
       state.linkStale = !!st.stale;
+      if (st.active_scene) state.activeScene = st.active_scene;
       if (st.ekf) {
+        state.ekfPose = { east_m: st.ekf.east_m, north_m: st.ekf.north_m, alt_m: st.ekf.alt_m,
+                          yaw_deg: st.ekf.yaw_deg, roll_deg: st.ekf.roll_deg, pitch_deg: st.ekf.pitch_deg };
         state.imu = { roll: st.ekf.roll_deg || 0, pitch: st.ekf.pitch_deg || 0, yaw: st.ekf.yaw_deg || 0 };
         $('ekfRoll').textContent = `${state.imu.roll.toFixed(1)}°`;
         $('ekfPitch').textContent = `${state.imu.pitch.toFixed(1)}°`;
@@ -1370,8 +1474,34 @@
         droneMarker.setLatLng([gpsPos.lat, gpsPos.lon]);
       }
       if (st.slam) {
-        $('slamPill').textContent = `SLAM: ${st.slam.keyframes}KF/${st.slam.loop_closures}L/${st.slam.cloud_points}P`;
+        $('slamPill').textContent = `MAPA 3D: ${st.slam.keyframes}KF/${st.slam.cloud_points}P`;
       }
+      if (st.nav) {
+        state.wifiNav = st.nav.wifi_reference !== false;
+        state.visualNav = st.nav.visual_reference !== false;
+        if ($('navWifiRef') && document.activeElement !== $('navWifiRef')) $('navWifiRef').checked = state.wifiNav;
+        if ($('navVisRef') && document.activeElement !== $('navVisRef')) $('navVisRef').checked = state.visualNav;
+      }
+      if (st.vision) {
+        if ($('flowOpticalOn') && document.activeElement !== $('flowOpticalOn')) $('flowOpticalOn').checked = st.vision.optical_flow_enabled !== false;
+        if ($('flowInputScale') && document.activeElement !== $('flowInputScale')) {
+          const pct = String(st.vision.flow_input_percent || Math.round((st.vision.flow_input_scale || 1) * 100));
+          const sel = $('flowInputScale');
+          if ([...sel.options].some(o => o.value === pct)) sel.value = pct;
+        }
+        if ($('visionCfgInfo')) {
+          const v = $('visionCfgInfo').querySelector('.v');
+          if (v) v.textContent = `${st.vision.optical_flow_enabled === false ? 'fluxo OFF (SLAM só sensores)' : 'fluxo ON'} · escala ${st.vision.flow_input_percent || 100}% · ${(st.vision.mapping_slam_mode || '')}`;
+        }
+      }
+      state.recognition = st.recognition || st.last_recognition || state.recognition;
+      state.hold = st.hold || st.last_hold || state.hold;
+      updateMapNavInfo(st);
+      if (st.wifi_soop) {
+        soopMappingOn = !!st.wifi_soop.mapping_active;
+        syncSoopMapButton();
+      }
+      if (st.place) { state.placeSummary = st.place; updatePlaceInfo(st.place, null); }
       // Link do drone (só vem no polling HTTP, que inclui o bloco udp):
       if (st.udp) {
         const addr = st.udp.drone_addr;
@@ -1392,6 +1522,51 @@
       if (d.sent_to_drone === false) log(`${label}: registrado no servidor, mas SEM LINK com o drone — nenhum frame em UDP 8888 (comando não entregue).`, 'WARN');
       else if (d.sent_to_drone) log(`${label}: enviado ao drone (${d.drone_addr || '?'}).`);
       else log(`${label}: ok.`);
+    }
+
+    function scanStepPayload() {
+      const deg = parseFloat($('scanStepDeg')?.value || '45');
+      const dwell = parseInt($('scanDwellMs')?.value || '350', 10);
+      return { step_deg: Number.isFinite(deg) ? deg : 45, dwell_ms: Number.isFinite(dwell) ? dwell : 350, capture_scan: true };
+    }
+    function syncSoopMapButton() {
+      const b = $('btnSoopMapToggle');
+      if (!b) return;
+      b.textContent = `Mapear BSSID/FP: ${soopMappingOn ? 'ON' : 'OFF'}`;
+      b.className = soopMappingOn ? 'primary' : 'ok';
+    }
+    function updateMapNavInfo(st) {
+      const el = $('mapNavInfo'); if (!el) return;
+      const v = el.querySelector('.v'); if (!v) return;
+      const rec = (st && (st.recognition || st.last_recognition)) || state.recognition || {};
+      const hold = (st && (st.hold || st.last_hold)) || state.hold || {};
+      const parts = [];
+      if (rec && (rec.steps_total || rec.scene)) {
+        parts.push(`Reconhecimento ${rec.active ? 'ATIVO' : 'ok'}: ${rec.steps_done || 0}/${rec.steps_total || 0}${rec.scene ? ' → ' + rec.scene : ''}`
+          + (rec.best && rec.best.score !== undefined ? ` (Wi-Fi score ${rec.best.score})` : '')
+          + (rec.visual_match && rec.visual_match.similarity !== undefined ? ` · CNN sim ${rec.visual_match.similarity}` : '')
+          + (rec.fused_pose ? ` · fundido E${rec.fused_pose.east_m} N${rec.fused_pose.north_m}` : ''));
+      }
+      if (hold && (hold.steps_total || (hold.anchors_found && hold.anchors_found.length))) {
+        parts.push(`Hold ${hold.active ? 'ATIVO' : 'ok'}: ${hold.steps_done || 0}/${hold.steps_total || 0} · FP ${hold.fingerprints_recorded || 0} · âncoras ${(hold.anchors_found || []).length}`);
+      }
+      if (!parts.length) parts.push((st && st.nav) ? `Navegação: ${(st.nav.sources || []).join(' + ')}` : 'aguardando');
+      v.textContent = parts.join(' | ');
+      updatePovHud();
+    }
+    function updatePlaceInfo(place, recResult) {
+      const el = $('placeInfo'); if (!el) return;
+      const v = el.querySelector('.v'); if (!v) return;
+      const p = place || state.placeSummary || {};
+      const byScene = p.by_scene || {};
+      const galTxt = p.entries ? `${p.entries} imagens (${Object.entries(byScene).map(([k, n]) => k + ':' + n).join(', ')})` : 'galeria vazia';
+      let txt = galTxt;
+      if (recResult) {
+        txt += recResult.matched
+          ? ` · RECONHECIDO ${recResult.scene} sim=${recResult.similarity}${recResult.fused_pose ? ' · fundido E' + recResult.fused_pose.east_m + ' N' + recResult.fused_pose.north_m : ''}`
+          : ` · sem match (sim=${recResult.similarity} < ${recResult.threshold})`;
+      }
+      v.textContent = txt;
     }
     let wsUserClosed = false;
     function connectWs() {
@@ -1418,16 +1593,44 @@
     $('btnConnect').onclick = () => connectWs();
     $('btnDisconnect').onclick = () => { wsUserClosed = true; if (state.ws) state.ws.close(); };
     connectWs(); // auto-conecta: painel já nasce recebendo telemetria
-    // Fallback HTTP: mesmo com WS caído, pills/EKF/horizonte atualizam a cada 2s.
+    // ===== SSE: backend empurra status, modelo 3D, mapa, Wi-Fi, reconhecimento/hold (sem polling) =====
+    let sse = null, sseConnected = false;
+    function refreshMapIfChanged(model) {
+      if (!model) return;
+      const sig = `${model.cloud_seq}|${model.mesh_rev}|${model.cells}|${(model.anchors_enu || []).length}`;
+      if (sig !== state._mapSig) {
+        state._mapSig = sig;
+        clearTimeout(state._mapT);
+        state._mapT = setTimeout(() => refreshMapData(), 100);
+      }
+    }
+    function connectSSE() {
+      if (!window.EventSource) return;
+      try { sse = new EventSource(`${apiBase()}/api/events/stream`); } catch { return; }
+      sse.onopen = () => { sseConnected = true; log('SSE conectado (push do backend).', 'INFO'); };
+      sse.onerror = () => { sseConnected = false; };
+      const on = (name, fn) => sse.addEventListener(name, ev => { let d; try { d = JSON.parse(ev.data); } catch { return; } fn(d); });
+      on('status', st => applyStatus(st));
+      on('model', model => { applyModel3d(model); refreshMapIfChanged(model); });
+      on('wifi_soop', () => { try { refreshWifiSoop(); } catch {} });
+      on('place', d => {
+        if (d && d.action === 'capture' && d.summary) { state.placeSummary = d.summary; updatePlaceInfo(d.summary, null); }
+        if (d && d.action === 'recognize' && d.result) { updatePlaceInfo(state.placeSummary, d.result); }
+      });
+      on('vision_config', cfg => { if ($('visionCfgInfo')) { const v = $('visionCfgInfo').querySelector('.v'); if (v) v.textContent = `${cfg.optical_flow_enabled === false ? 'fluxo OFF (SLAM só sensores)' : 'fluxo ON'} · escala ${cfg.flow_input_percent || 100}% · ${cfg.mapping_slam_mode || ''}`; } });
+    }
+    connectSSE();
+    refreshAnchors3d();
+    refreshMapData();
+    // Fallback: só se o SSE não estiver conectado (ex.: proxy antigo) — sem polling quando há push.
     setInterval(async () => {
-      try {
-        const r = await fetch(`${apiBase()}/api/status`);
-        if (r.ok) applyStatus(await r.json());
-      } catch {}
+      if (sseConnected) return;
+      try { const r = await fetch(`${apiBase()}/api/status`); if (r.ok) applyStatus(await r.json()); } catch {}
     }, 2000);
+    setInterval(() => { if (!sseConnected) { refreshMapData(); refreshAnchors3d(); } }, 1800);
     $('btnArm').onclick = async () => cmdLog(await postApi('/api/arm', { arm: true }), 'ARM');
     $('btnDisarm').onclick = async () => cmdLog(await postApi('/api/arm', { arm: false }), 'DISARM');
-    $('btnStepScan').onclick = async () => cmdLog(await postApi('/api/scan/step', { step_deg: 45, dwell_ms: 350 }), 'Passo de scan 45°');
+    $('btnStepScan').onclick = async () => { const p = scanStepPayload(); cmdLog(await postApi('/api/scan/step', p), `Mapear giro ${p.step_deg}°`); };
     $('btnSaveScene').onclick = async () => cmdLog(await postApi('/api/scenes/save', { name: $('sceneName').value || 'cena' }), 'Salvar cena');
     $('btnLoadScene').onclick = async () => {
       const r = await postApi('/api/scenes/load', { name: $('sceneSelect').value || 'cena' });
@@ -1447,8 +1650,51 @@
       if (!confirm('Reiniciar o firmware agora?')) return;
       cmdLog(await postApi('/api/fw/reboot'), 'Reboot do firmware');
     };
+    if ($('btnApplyVisionCfg')) $('btnApplyVisionCfg').onclick = async () => {
+      const scale = Math.max(0.1, Math.min(1, (parseFloat($('flowInputScale')?.value || '100') || 100) / 100));
+      cmdLog(await postApi('/api/vision/config', { input_scale: scale, optical_flow_enabled: $('flowOpticalOn')?.checked !== false }), 'Visão / fluxo óptico');
+    };
+    if ($('navWifiRef')) $('navWifiRef').onchange = async () => cmdLog(await postApi('/api/nav/config', { wifi_reference: $('navWifiRef').checked }), 'Wi-Fi como referência na navegação');
+    if ($('navVisRef')) $('navVisRef').onchange = async () => cmdLog(await postApi('/api/nav/config', { visual_reference: $('navVisRef').checked }), 'Reconhecimento visual (CNN) na navegação');
+    if ($('btnMapSweep')) $('btnMapSweep').onclick = async () => {
+      const r0 = await postApi('/api/wifi/mapping/toggle', { active: true });
+      if (r0.ok) { soopMappingOn = true; syncSoopMapButton(); }
+      const p = scanStepPayload();
+      cmdLog(await postApi('/api/scan/step', p), `Mapear (giro ${p.step_deg}° + gravar Wi-Fi/âncoras)`);
+    };
+    if ($('btnRecognize')) $('btnRecognize').onclick = async () => {
+      const p = scanStepPayload();
+      cmdLog(await postApi('/api/recognize/start', p), `Reconhecer cenário (giro ${p.step_deg}° · Wi-Fi + CNN + sensores)`);
+    };
+    if ($('btnRecognizeStop')) $('btnRecognizeStop').onclick = async () => cmdLog(await postApi('/api/recognize/stop'), 'Parar reconhecimento');
+    if ($('btnHoldMap')) $('btnHoldMap').onclick = async () => {
+      const p = scanStepPayload();
+      cmdLog(await postApi('/api/hold/map', p), `Hold: mapear + encontrar âncoras (giro ${p.step_deg}°)`);
+    };
+    if ($('btnHoldStop')) $('btnHoldStop').onclick = async () => cmdLog(await postApi('/api/hold/stop'), 'Parar hold');
+    if ($('btnPlaceCapture')) $('btnPlaceCapture').onclick = async () => {
+      const r = await postApi('/api/place/capture', {});
+      if (r.ok) { log(`Snapshot do local salvo (embedding CNN): ${r.data.entry.id}`, 'INFO'); if (r.data.summary) { state.placeSummary = r.data.summary; updatePlaceInfo(r.data.summary, null); } }
+      else log(`Captura do local falhou: ${JSON.stringify(r.data)}`, 'ERR');
+    };
+    if ($('btnPlaceRecognize')) $('btnPlaceRecognize').onclick = async () => {
+      const r = await postApi('/api/place/recognize', { scene: state.activeScene || null, fuse: true });
+      if (r.ok) {
+        updatePlaceInfo(state.placeSummary, r.data);
+        log(r.data.matched ? `Local reconhecido por CNN: ${r.data.scene} (cosseno ${r.data.similarity})` : `Sem match visual (cosseno ${r.data.similarity} < ${r.data.threshold})`, r.data.matched ? 'INFO' : 'WARN');
+      } else log(`Reconhecimento por imagem: ${JSON.stringify(r.data)}`, 'ERR');
+    };
+    const povModelClick = () => {
+      $('camNavMode').value = 'pov';
+      state.showCloud = true; $('btnToggleCloud').classList.add('ok'); if (cloudPointsObj) cloudPointsObj.visible = true;
+      state.showFaces = true; $('btnToggleFaces').classList.add('ok'); if (meshSurfaceObj) meshSurfaceObj.visible = true;
+      refreshAnchors3d(); updatePovHud();
+      log('POV da câmera + modelo 3D rastreado ativo (cena mapeada).', 'INFO');
+    };
+    if ($('btnPovModel')) $('btnPovModel').onclick = povModelClick;
+    if ($('btnPovModel2')) $('btnPovModel2').onclick = povModelClick;
+    if ($('camNavMode')) $('camNavMode').onchange = () => updatePovHud();
 
-    setInterval(refreshMapData, 1800);
     setInterval(drawHorizon, 80);
 
     // === PS2 / GAMEPAD POLLING, MAPPING & RC STREAM ===
@@ -1507,7 +1753,7 @@
       { id: 'mode_rtl', label: 'Modo RTL (Retorno)' },
       { id: 'mission_start', label: 'Iniciar Missão' },
       { id: 'mission_abort', label: 'Abortar Missão' },
-      { id: 'loop_closure', label: 'Otimizar SLAM / Loop Closure' },
+      { id: 'loop_closure', label: 'Otimizar mapa 3D (loop closure)' },
       { id: 'motor_stop_all', label: 'Parar Todos os Motores' },
       { id: 'origin_clear', label: 'Limpar Origem Manual' },
     ];
@@ -1797,7 +2043,7 @@
       if (!actId) return;
       if (actId === 'motor_start_all') postApi('/api/motor/start_all', { throttle: 0.15 });
       else if (actId === 'motor_stop_all') postApi('/api/motor/stop_all');
-      else if (actId === 'scan_step_45') postApi('/api/scan/step', { step_deg: 45, dwell_ms: 350 });
+      else if (actId === 'scan_step_45') postApi('/api/scan/step', scanStepPayload());
       else if (actId === 'arm_on') postApi('/api/arm', { arm: true });
       else if (actId === 'disarm_off') postApi('/api/arm', { arm: false });
       else if (actId === 'arm_toggle') postApi('/api/arm', { arm: $('armPill')?.textContent !== 'ARMED' });
@@ -2441,16 +2687,25 @@
     function loop() {
       const mode = $('camNavMode').value;
       if (mode === 'pov') {
+        // POV da câmera do drone: câmera 3D na pose do EKF (x=leste, y=altitude, z=-norte) sobre a imagem real.
         controls3d.enabled = false;
+        const e = state.ekfPose || {};
+        const ex = Number.isFinite(e.east_m) ? e.east_m : 0;
+        const ny = Number.isFinite(e.north_m) ? e.north_m : 0;
+        const az = Number.isFinite(e.alt_m) ? e.alt_m : 1.4;
+        cam3d.position.set(ex, az, -ny);
         cam3d.rotation.order = 'YXZ';
         cam3d.rotation.y = -state.imu.yaw * Math.PI / 180;
         cam3d.rotation.x = -state.imu.pitch * Math.PI / 180;
         cam3d.rotation.z = -state.imu.roll * Math.PI / 180;
+        gridHelper3d.visible = false;
       } else if (mode === 'top') {
+        gridHelper3d.visible = true;
         controls3d.enabled = true;
         cam3d.position.lerp(new THREE.Vector3(0, 22, 0.01), 0.1);
         controls3d.update();
       } else {
+        gridHelper3d.visible = true;
         controls3d.enabled = true;
         controls3d.update();
       }

@@ -461,8 +461,9 @@ class WifiSoopManager:
                     distance_m=dist_m,
                 ))
 
+        mapping_out = None
         if self.mapping_active:
-            self.record_mapping_observations(
+            mapping_out = self.record_mapping_observations(
                 beacons=beacons,
                 pose_enu=(initial_enu[0], initial_enu[1], ref_alt),
                 yaw_deg=yaw_deg,
@@ -515,6 +516,7 @@ class WifiSoopManager:
             "solution_enu": solution,
             "fingerprint_match": fp_match,
             "fingerprints_count": len(self.fingerprints),
+            "mapping": mapping_out,
             "ranges": [r.model_dump(mode="json") for r in ranges],
         }
 

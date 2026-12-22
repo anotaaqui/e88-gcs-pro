@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -33,6 +34,7 @@ class SceneManager:
                     "saved_at": data.get("saved_at", ""),
                     "anchors_count": len(data.get("anchors", [])),
                     "cells_count": len(data.get("cells", [])),
+                    "fingerprints_count": len(data.get("fingerprints") or []),
                     "ref": data.get("ref"),
                 }
             )
@@ -45,6 +47,7 @@ class SceneManager:
         anchors: list[Anchor],
         cells: list[dict],
         waypoints: list[Waypoint],
+        fingerprints: list[dict] | None = None,
     ) -> dict:
         payload = {
             "name": name,
@@ -53,10 +56,46 @@ class SceneManager:
             "anchors": [a.model_dump(mode="json") for a in anchors],
             "cells": cells,
             "waypoints": [w.model_dump(mode="json") for w in waypoints],
+            # Fingerprints Wi-Fi da cena: usados no Reconhecimento (mapear/reconhecer por passos em graus).
+            "fingerprints": list(fingerprints or []),
         }
         path = self._path(name)
         path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        return {"name": name, "file": path.name, "anchors_count": len(anchors), "cells_count": len(cells)}
+        return {"name": name, "file": path.name, "anchors_count": len(anchors), "cells_count": len(cells),
+                "fingerprints_count": len(fingerprints or [])}
+
+    def recognize(self, rssi_vector: dict[str, float]) -> dict | None:
+        """Reconhece a cena conhecida mais provável pela assinatura RSSI (fingerprint Wi-Fi)."""
+        if not rssi_vector:
+            return None
+        cur = {str(k).upper(): float(v) for k, v in rssi_vector.items()}
+        best: dict | None = None
+        for p in sorted(self.scenes_dir.glob("*.json")):
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            for fp in data.get("fingerprints") or []:
+                vec = {str(k).upper(): float(v) for k, v in (fp.get("rssi_vector") or {}).items()}
+                common = set(vec) & set(cur)
+                if not common:
+                    continue
+                rmse = math.sqrt(sum((vec[k] - cur[k]) ** 2 for k in common) / len(common))
+                overlap = len(common) / max(1, len(cur))
+                score = rmse - 3.0 * overlap
+                if best is None or score < best["score"]:
+                    best = {
+                        "scene": data.get("name") or p.stem,
+                        "fp_id": fp.get("fp_id"),
+                        "pose_enu": fp.get("pose_enu"),
+                        "lat": fp.get("lat"),
+                        "lon": fp.get("lon"),
+                        "score": round(score, 3),
+                        "rssi_rmse_db": round(rmse, 2),
+                        "common_aps": len(common),
+                        "fingerprints_in_scene": len(data.get("fingerprints") or []),
+                    }
+        return best
 
     def load_scene(self, name: str) -> dict | None:
         path = self._path(name)

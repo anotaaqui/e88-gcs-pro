@@ -1,4 +1,21 @@
-# E88 GCS Pro v49 (0.5.0)
+# E88 GCS Pro v49 (0.6.0)
+
+## 0.6.0 — Sem navegação por SLAM visual; mapear/reconhecer + Wi‑Fi/CNN opcionais no Kalman
+
+Decisão de arquitetura: navegação usa **Kalman de sensores** (acc, giroscópio, bússola, barômetro)
++ fontes opcionais **RSSI/âncoras Wi‑Fi** e **reconhecimento visual de localidade (CNN, cosseno de embeddings)**.
+SLAM visual e fluxo óptico ficam apenas para **mapear / referenciar / geolocalizar**. Não há lidar no ESP32‑S3.
+
+- **Fluxo óptico e SLAM visual só no mapeamento**: em `vehicle_bridge.ingest_telemetry`, `update_flow`, keyframes e nuvem só rodam com `mapping_active`; fluxo óptico é opcional (`optical_flow_enabled`); desligado, mapeia só com sensores.
+- **Navegação**: `GET/POST /api/nav/config` com toggles `wifi_reference` (Kalman RSSI/âncoras Wi‑Fi) e `visual_reference` (CNN de localidade), persistidos em SQLite. Status em `nav.sources` e `nav.visual_slam_navigation=false`.
+- **Visão/fluxo óptico**: `GET/POST /api/vision/config` com `input_scale` (0.1–1.0; reduz o frame do fluxo p/ performance) e `optical_flow_enabled`; enviado por UDP (`vision_config`) e persistido.
+- **Mapear (passos em graus)**: `POST /api/scan/step` com `step_deg`/`dwell_ms`; UI seleciona graus (15–180°) e dwell. Durante o mapeamento cada frame novo da câmera vira snapshot da localidade (embedding CNN + pose/ângulo).
+- **Reconhecimento em varredura**: `POST /api/recognize/start|stop` — a cada varredura combina sensores (EKF) + fingerprint Wi‑Fi + CNN visual da galeria e funde a pose no Kalman (respeitando os toggles).
+- **Hold para mapear e achar âncoras**: `POST /api/hold/map|stop` — paira, gira em graus, grava fingerprints Wi‑Fi e estima APs/âncoras (`anchors_found`).
+- **Reconhecimento de localidade por snapshot (CNN leve)**: `src/e88_gcs/place_recognition.py` — MobileNetV3‑Small (penúltimo bloco 1024‑d, TTA flip) como extrator de embeddings; galeria persistida por cena em `data/place_gallery/<cena>/` (embeddings + pose/yaw). Comparação **sempre cosseno entre embeddings** (centralizados pela média da galeria), **nunca imagem raw**. `POST /api/place/capture`, `POST /api/place/recognize`, `GET /api/place/gallery`, `DELETE /api/place/gallery/{id}`, `GET /api/place/status`. Fallback vetorial (gradientes) se torch/torchvision ausente.
+- **POV câmera + modelo rastreado**: em cena mapeada, câmera 3D na pose do EKF sobre a imagem real (`POV + Modelo`); `GET /api/model3d` entrega âncoras em ENU + contadores; grade some no POV.
+- **SSE + WS**: `GET /api/events/stream` (SSE) empurra `status`, `model`, `wifi_soop`, `recognition`, `hold`, `place`, `vision_config`, `nav_config`; ticker no backend envia só quando algo muda. Frontend usa `EventSource` (polling HTTP só como fallback se SSE cair); WS continua para telemetria/vídeo.
+- **Testes**: `tests/test_place_recognition.py`, `tests/test_new_features_api.py`, validação `tests/place_validation.py` (salas 3D sintéticas: mesma cena em ângulos diferentes vs lugares distintos).
 
 ## Correções 0.5.0 (auditoria da jornada)
 

@@ -10,6 +10,8 @@ class FlightMode(str, Enum):
     FREE = "FREE"
     ROUTE = "ROUTE"
     RTL = "RTL"
+    HOVER = "HOVER"
+    LAND = "LAND"
 
 
 class AnchorType(str, Enum):
@@ -72,6 +74,8 @@ class TelemetryFrame(BaseModel):
     flow: FlowSample = Field(default_factory=FlowSample)
     gps: GpsSample | None = None
     ranges: list[RangeMeasurement] = Field(default_factory=list)
+    # Campo legado (nome "lidar2d"): pontos 2D de obstáculo vindos dos recursos do ESP32-S3
+    # (sensores + fluxo óptico opcional). NÃO há lidar no ESP32-S3.
     lidar2d: list[LidarPoint2D] = Field(default_factory=list)
 
 
@@ -108,6 +112,13 @@ class EkfConfigRequest(BaseModel):
     r_flow: float = Field(0.08, gt=1e-4, le=10.0)
     r_anc: float = Field(0.35, gt=1e-4, le=25.0)
     r_gps: float = Field(2.5, gt=1e-2, le=100.0)
+
+
+class FlowConfigRequest(BaseModel):
+    """Visão/mapeamento: escala da entrada do fluxo óptico (reduz o frame p/ performance)
+    e fluxo óptico opcional — desligado, o mapeamento usa só SLAM de sensores (acc, giroscópio, bússola, baro)."""
+    input_scale: float | None = Field(default=None, ge=0.1, le=1.0)
+    optical_flow_enabled: bool | None = None
 
 
 class Ps2MappingConfig(BaseModel):
