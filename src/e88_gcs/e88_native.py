@@ -26,7 +26,7 @@ PROFILE_SPECS: dict[str, dict[str, Any]] = {
         "frame_bytes": 9, "rate_hz": 25, "confidence": "community-capture",
         "source": "Buff220 E88 Pro reverse engineering; verify against the exact aircraft",
         "capabilities": ["takeoff", "land", "emergency_stop", "flip", "headless", "headless_on",
-                         "headless_off", "return_home", "calibrate_gyro", "camera_front",
+                         "headless_off", "unlock", "return_home", "calibrate_gyro", "camera_front",
                          "camera_bottom", "stop_flight", "telemetry_raw"],
         "camera_codes": {"front": 1, "bottom": 2},
         "heartbeat": {"payload_hex": "01 01", "interval_ms": 1000},
@@ -69,7 +69,7 @@ PROFILE_SPECS: dict[str, dict[str, Any]] = {
 
 LEGACY_FLAGS = {"takeoff": 0x01, "land": 0x02, "emergency_stop": 0x04,
                 "flip": 0x08, "headless_on": 0x10, "return_home": 0x20,
-                "calibrate_gyro": 0x80}
+                "unlock": 0x40, "calibrate_gyro": 0x80}
 WIFI8_FLAGS = {"takeoff": 0x01, "land": 0x02, "emergency_stop": 0x04,
                "flip": 0x08, "headless_on": 0x10, "lock": 0x20,
                "unlock": 0x40, "calibrate_gyro": 0x80}
@@ -151,7 +151,10 @@ def action_encoding(profile: str, action: str, *, headless: bool = False,
     action = action.lower()
     if profile == "e88pro_7099_legacy9":
         if action in LEGACY_FLAGS:
-            return {"kind": "control_flag", "flags": LEGACY_FLAGS[action], "duration_ms": 320}
+            # unlock (0x40) e calibracao (0x80) precisam de mais frames (~0,6-0,8 s) para o
+            # drone reconhecer o botao do controle; takeoff/land/etc ficam em 320 ms.
+            dur = 800 if action == "unlock" else (650 if action == "calibrate_gyro" else 320)
+            return {"kind": "control_flag", "flags": LEGACY_FLAGS[action], "duration_ms": dur}
         if action == "headless_off":
             return {"kind": "control_flag", "flags": 0, "duration_ms": 320, "headless": False}
         if action == "camera_front":
@@ -437,10 +440,13 @@ class E88NativeLink:
             seq: list[str] = []
             if "enter_wifi_control" in caps:
                 seq.append("enter_wifi_control")
-            if "unlock" in caps:
-                seq.append("unlock")
+            # Ordem do controle fisico: calibrar giro primeiro (luzes piscando -> solidas)
+            # e so depois liberar os motores (unlock 0x40); unlock antes da calibracao podia
+            # ser cancelado pela propria calibracao no E88 Pro 9 bytes.
             if "calibrate_gyro" in caps:
                 seq.append("calibrate_gyro")
+            if "unlock" in caps:
+                seq.append("unlock")
             if prof == "e88pro_7099_gl21" and "altitude_hold_on" in caps:
                 seq.append("altitude_hold_on")
         steps: list[dict[str, Any]] = []

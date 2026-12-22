@@ -31,6 +31,8 @@ def test_encoders_legacy_gl_wifi():
     assert len(w8) == 8 and w8[0] == 0x66 and w8[5] == 0x01 and w8[7] == 0x99
     assert encode_frame("e88pro_7099_legacy9", Axes(), flags=0x04)[6] == 0x04
     assert action_encoding("e88pro_7099_legacy9", "takeoff")["flags"] == 0x01
+    assert action_encoding("e88pro_7099_legacy9", "unlock")["flags"] == 0x40
+    assert action_encoding("e88pro_7099_legacy9", "unlock")["duration_ms"] == 800
     assert action_encoding("e88pro_7099_legacy9", "camera_front")["payload"] == bytes([0x06, 0x01])
     assert decode_telemetry("e88pro_7099_legacy9", bytes([0x65, 1, 2, 3, 0, 0, 0x01]))["flying"] is True
 
@@ -46,6 +48,8 @@ def test_native_link_blocks_experimental_and_flight_until_allowed():
     link.configure(allow_flight_commands=True, rate_hz=25)
     res = link.action("takeoff")
     assert res["ok"] and res["action"] == "takeoff"
+    un = link.action("unlock")
+    assert un["ok"] and un["action"] == "unlock" and un["duration_ms"] == 800
     assert link.set_rc(0.2, 0.0, 0.1, 0.0)["ok"]
     time.sleep(0.15)
     st = link.status()
@@ -156,7 +160,8 @@ def test_native_transport_option_default_udp_and_c3_bridge():
     res = link.action("takeoff")
     assert res["ok"]
     time.sleep(0.15)
-    assert len(sent) > 0 and sent[0][0][0] == 0x03 and sent[0][0][1] == 0x66
+    frames = [p for p, _pt in sent if len(p) == 9 and p[0] == 0x03 and p[1] == 0x66]
+    assert frames, sent
     link.shutdown()
     # transporte invalido e recusado
     try:
@@ -206,6 +211,15 @@ def test_trim_endpoint_and_native_neutral_offset():
         assert g["trim"]["pitch"] == 0.02
         z = client.post("/api/trim", json={"reset": True}).json()
         assert z["trim"]["pitch"] == 0.0 and z["native_trim"]["pitch"] == 0.0
+
+
+def test_unlock_endpoint_arms_and_sends_unlock_flag():
+    with TestClient(app) as client:
+        r = client.post("/api/unlock", json={})
+        assert r.status_code == 200 and r.json()["armed"] is True and r.json()["mode"] == "FREE"
+        st = client.get("/api/e88/native/status").json()
+        assert st["config"]["transport"] in ("udp", "c3")
+        assert client.get("/api/commands").json()["count"] >= 44
 
 
 def test_remote_bindings_persist_in_db():

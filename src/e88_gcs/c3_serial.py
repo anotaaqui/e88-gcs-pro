@@ -51,7 +51,7 @@ class Esp32C3SerialBridge:
             return {"ok": False, "error": self.last_error}
         self.disconnect()
         try:
-            ser = serial.Serial(port=port, baudrate=int(baudrate), timeout=0.25, write_timeout=0.5)
+            ser = serial.Serial(port=port, baudrate=int(baudrate), timeout=0.25, write_timeout=0.35)
         except Exception as exc:
             self.last_error = str(exc)
             self.connected = False
@@ -96,7 +96,21 @@ class Esp32C3SerialBridge:
                 return True
             except Exception as exc:
                 self.last_error = str(exc)
-                self.connected = False
+                msg = str(exc).lower()
+                # Timeout de escrita = C3 ocupado (Wi-Fi/scan) e buffer USB cheio:
+                # NAO derruba a serial; descarta o buffer de saida e tenta no proximo tick.
+                if "timeout" in msg:
+                    try:
+                        self._ser.reset_output_buffer()
+                    except Exception:
+                        pass
+                    return False
+                # Porta realmente caiu/replugou: mantem o estado para o usuario reconectar.
+                try:
+                    if not self._ser.is_open:
+                        self.connected = False
+                except Exception:
+                    self.connected = False
                 return False
 
     def _rx_loop(self) -> None:

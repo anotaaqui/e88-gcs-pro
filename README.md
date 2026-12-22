@@ -1,4 +1,28 @@
-# E88 GCS Pro v49 (0.9.22)
+# E88 GCS Pro v49 (0.9.26)
+
+## 0.9.26 — Botão 🔓 DESTRAVAR HÉLICE + ligar/Parear em ordem + link persiste entre restarts
+
+- Novo botão **🔓 DESTRAVAR HÉLICE** no controle virtual (e tecla **U** / mapeável): `POST /api/unlock` — arma o controle (`ARMED`/`FREE`) e envia o flag nativo **unlock 0x40 por 800 ms** sem decolar; depois é só empurrar o throttle para cima.
+- **⏻ LIGAR / PAREAR** agora manda **calibrate_gyro 0x80 (650 ms) → unlock 0x40 (800 ms)** — evita a calibração cancelar o unlock das hélices.
+- O link nativo E88 **persiste ligado** no boot (config `enabled` salva no banco é restaurada; antes todo restart forçava `enabled=False` e o controle parava de mandar comandos). O endpoint `/api/unlock` e `/api/start` sempre colocam em `FREE` e armam.
+- Corrige o sintoma "para toda hora": após restart o link direto UDP/bridge continua ativo e os sticks/trim passam a ser aceitos após Destravar/ LIGAR-PAREAR.
+
+## 0.9.25 — Ligar/Parear: calibrar giro (0x80) ANTES do unlock de hélice (0x40) + rearmar sempre
+
+- Ordem corrigida na sequência do **⏻ LIGAR / PAREAR**: `calibrate_gyro` (650 ms, luzes piscando → sólidas) e depois `unlock` (800 ms, libera as hélices); antes o unlock vinha antes e a calibração podia travar os motores de novo.
+- O endpoint `/api/start` sempre arma (`armed=True`) e volta ao modo `FREE`, mesmo se o controle estava em `RTL`/`IDLE` — sticks/trim/direcional só são aceitos armado em FREE/IDLE/HOVER. Com o link direto UDP ativo (`tx > 0`), os flags 0x80/0x40 saem direto para `192.168.1.1:7099`.
+
+## 0.9.24 — Pareamento correto do E88 Pro 9 bytes: UNLOCK (0x40) + calibrar giro (0x80)
+
+- O protocolo Wi‑Fi UFO/E88 Pro 9 bytes tem o flag **0x40 = unlock motor** (o “botão do controle com as luzes piscando”): o **Ligar/Parear** agora manda **unlock 0x40 (800 ms) → calibrate_gyro 0x80 (650 ms)** e arma o controle (`ARMED`/`FREE`) — antes só mandava calibrar giro, então o drone não destravava os motores e os sticks ficavam sem efeito.
+- `unlock` incluído nas capabilities do perfil `e88pro_7099_legacy9` e em `LEGACY_FLAGS`; takeoff/land/etc continuam 320 ms. C3 bridge + link nativo seguem enviando os frames via USB.
+- Lembrete: após restart da base o controlador volta `DISARMED/IDLE`; clique **⏻ LIGAR / PAREAR** antes dos sticks (e o link E88 precisa estar LIGADO via bridge C3).
+
+## 0.9.23 — C3 reconecta sozinho no drone + serial USB tolerante a timeout de escrita
+
+- O C3 guarda a rede do drone na NVS (`WIFI-UFO-042e4a`, host/porta/vídeo) e, no modo bridge, tenta reconectar a cada ~8 s enquanto o drone estiver desligado; ao religar o drone ele volta para `CONECTADO` (OLED `BRIDGE / CONECTADO` + IP) sem precisar reconfigurar. Se o S3 reaparecer, no boot o C3 prioriza o AP `E88-S3-SYNC`.
+- `Esp32C3SerialBridge.send_packet`: **timeout de escrita não derruba mais a serial** (C3 ocupado em Wi‑Fi/scan enchia o buffer USB e marcava `connected=False`/`Write timeout`); agora descarta o buffer de saída e continua conectado, retomando no próximo tick. `write_timeout=0.35 s`.
+- Link E88 via bridge permanece ligado na base; quando o C3 reconecta no drone os frames voltam automaticamente (deadman + trim continuam).
 
 ## 0.9.22 — Trim no controle virtual (frente/trás, roll, yaw, reset) aplicado aos frames E88
 

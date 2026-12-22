@@ -57,7 +57,7 @@ WEB_HTML = BASE_DIR / "web" / "e88_gcs_pro.html"
 DATA_DIR = Path(os.environ.get("E88_GCS_DATA_DIR", str(BASE_DIR / "data")))
 OTA_DIR = DATA_DIR / "ota"
 
-app = FastAPI(title="E88 GCS Pro Backend", version="0.9.22")
+app = FastAPI(title="E88 GCS Pro Backend", version="0.9.26")
 
 # Token opcional de LAN: se E88_GCS_TOKEN estiver definido, mutações exigem
 # header X-GCS-Token. Sem a variável, comportamento atual (LAN confiável).
@@ -292,10 +292,9 @@ if isinstance(_saved_loc, dict) and "lat" in _saved_loc and "lon" in _saved_loc:
 try:
     _saved_native = db.get_kv("e88_native_config")
     if isinstance(_saved_native, dict) and _saved_native:
-        # Perfil/host persistidos; o enable nunca sobe sozinho apos restart (seguranca).
-        _native_kw = {k: v for k, v in _saved_native.items() if k != "enabled"}
-        _native_kw["enabled"] = False
-        e88_native.configure(**_native_kw)
+        # Restaura perfil/host/transporte E o estado ligado: cada restart nao deve derrubar
+        # o link que o operador deixou ativo (ex.: link direto UDP 192.168.1.1:7099).
+        e88_native.configure(**dict(_saved_native))
 except Exception:
     pass
 
@@ -1597,6 +1596,18 @@ class TakeoffRequest(BaseModel):
     alt_m: float = Field(1.5, ge=0.3, le=30.0)
 
 
+@app.post("/api/unlock")
+def api_unlock() -> dict:
+    """Destravar hélices (flag unlock 0x40 no E88 nativo) sem decolar: arma + FREE e envia unlock."""
+    controller.set_mode(FlightMode.FREE)
+    controller.set_arm(True)
+    native = None
+    if e88_native.status()["config"].get("enabled"):
+        native = e88_native.action("unlock")
+    return {"ok": True, "armed": True, "mode": "FREE", "native": native,
+            "hint": "hélices destravadas; empurre o throttle para cima para subir"}
+
+
 @app.post("/api/takeoff")
 def api_takeoff(req: TakeoffRequest | None = None) -> dict:
     """Decolar: exige ARM previo; envia takeoff (JSON UDP) e acao nativa quando habilitada."""
@@ -1838,6 +1849,7 @@ def _command_catalog() -> list[dict[str, Any]]:
         # ligar/parear (como botao do controle com luzes piscando)
         {"id": "start", "phase": "preflight", "label": "Ligar/Parear (botão do controle)", "method": "POST", "endpoint": "/api/start", "body": {}, "udp": {"cmd": "arm", "arm": True}, "native_action": "unlock/calibrate_gyro (sequência do perfil)"},
         {"id": "rc_pulse", "phase": "flight", "label": "Direcional na tela (throttle/yaw/pitch/roll)", "method": "POST", "endpoint": "/api/rc/pulse", "body": {"axis": "throttle", "direction": "up", "value": 0.35, "duration_ms": 600}, "udp": {"cmd": "rc", "throttle": 0.35}},
+        {"id": "unlock_props", "phase": "preflight", "label": "Destravar hélices (unlock 0x40)", "method": "POST", "endpoint": "/api/unlock", "body": {}, "udp": None, "native_action": "unlock"},
         # decolagem
         {"id": "takeoff", "phase": "takeoff", "label": "Decolar (exige ARM)", "method": "POST", "endpoint": "/api/takeoff", "body": {"alt_m": 1.5}, "udp": {"cmd": "takeoff", "alt_m": 1.5}, "native_action": "takeoff"},
         {"id": "hover", "phase": "takeoff", "label": "Pairar (hover)", "method": "POST", "endpoint": "/api/hover", "body": {}, "udp": {"cmd": "hover"}, "native_action": "altitude_hold_on"},

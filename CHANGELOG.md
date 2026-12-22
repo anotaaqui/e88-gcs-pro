@@ -1,5 +1,23 @@
 # Changelog — E88 GCS Pro
 
+## 0.9.26 (2026-12-22)
+
+- Botao "DESTRAVAR HELICE" no controle (POST /api/unlock: arma + FREE + unlock 0x40 800ms) e tecla U/mapeavel; Ligar/Parear calibrate_gyro 0x80 -> unlock 0x40.
+- Link nativo E88 persiste enabled entre restarts (nao forca mais enabled=False no boot).
+
+## 0.9.25 (2026-12-22)
+
+- Ligar/Parear: ordem calibrate_gyro (650ms) -> unlock (800ms) no legacy9; evita a calibracao cancelar o unlock. /api/start rearma e volta para FREE mesmo se estiver em RTL/IDLE. Link direto UDP confirmado (tx/rx com drone em 192.168.1.1:7099).
+
+## 0.9.24 (2026-12-22)
+
+- Pareamento E88 Pro legacy9: flag unlock 0x40 (unlock motor) adicionado; Ligar/Parear manda unlock 800ms + calibrate_gyro 650ms e arma/FREE. Antes so calibrava giro e os motores ficavam travados.
+
+## 0.9.23 (2026-12-22)
+
+- C3 bridge reconecta sozinho no drone ao religar (config NVS; retry a cada 8s; OLED CONECTANDO/CONECTADO).
+- c3_serial: timeout de escrita (C3 ocupado em Wi-Fi/scan) nao marca mais a serial como desconectada; descarta o buffer e segue; write_timeout 0.35s.
+
 ## 0.9.22 (2026-12-22)
 
 - Trim no controle virtual E88 (botoes frente/tras/roll/yaw/reset + leitura P/R/Y/T); trim aplicado ao neutro dos frames nativos (E88NativeLink._trim), persistido no banco, GET/POST /api/trim devolvem trim e native_trim; mapeavel no teclado/gamepad.
