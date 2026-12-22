@@ -1637,6 +1637,19 @@ def api_e88_ligar() -> dict:
     controller.set_mode(FlightMode.FREE)
     controller.set_arm(True)
     native = e88_native.start_sequence()
+    # 5) video da camera do drone: no modo base (UDP direto) usa a URL RTSP do perfil
+    # (ex.: E88 Pro rtsp://192.168.1.1:7070/webcam). O VideoSourceManager reconecta sozinho.
+    try:
+        spec = E88_NATIVE_PROFILES.get(str(e88_native.status()["config"].get("profile")), {})
+        vurl = str(spec.get("video_url") or "")
+        if vurl and transport == "udp":
+            vst = video_source.status()
+            if vst.get("source_url") != vurl:
+                video_source.configure(vurl)
+            if not vst.get("running"):
+                video_source.start(vurl)
+    except Exception:
+        pass
     return {"ok": bool(native and native.get("ok")), "armed": True, "mode": "FREE",
             "transport": transport, "bridge": dict(_c3_bridge_status), "native": native,
             "hint": "PRONTO: empurre o throttle para cima (▲ Subir) para decolar"}

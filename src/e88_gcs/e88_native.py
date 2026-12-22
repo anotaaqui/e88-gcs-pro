@@ -212,15 +212,18 @@ def decode_telemetry(profile: str, data: bytes) -> dict[str, Any]:
 def _axis_to_byte(v: float, deflection: int, throttle: bool = False) -> int:
     v = max(-1.0, min(1.0, float(v)))
     out = 128 + int(round(v * float(deflection)))
-    if throttle and out < 0:
-        out = 0
-    return max(0, min(255, out))
+    if throttle:
+        return max(0, min(255, out))
+    # E88 Pro: faixa util dos eixos de atitude no controle real e 50..200 (centro 128).
+    # Fora disso (ex.: 0x01/0xFF) o drone pode ignorar o comando (roll esquerdo mudo).
+    return max(50, min(200, out))
 
 
 class E88NativeLink:
     """Envia frames binarios E88 por UDP num thread (taxa fixa + deadman + heartbeat)."""
 
-    DEFLECTIONS = {1: 40, 2: 60, 3: 127}
+    # Passos de byte por gear; 3 = 72 -> 128 +/- 72 = 56..200 (dentro da faixa 50..200 do E88).
+    DEFLECTIONS = {1: 40, 2: 60, 3: 72}
 
     def __init__(self) -> None:
         self._lock = threading.RLock()

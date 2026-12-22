@@ -1217,7 +1217,7 @@
     function e88SyncGearButton() {
       const g = Number(($('e88Gear') && $('e88Gear').value) || 3);
       const b = $('e88QuickGear');
-      if (b) b.textContent = `⚡ VELOCIDADE ${g} (${g === 1 ? 40 : g === 2 ? 60 : 127})`;
+      if (b) b.textContent = `⚡ VELOCIDADE ${g} (${g === 1 ? 40 : g === 2 ? 60 : 72})`;
     }
     async function e88Action(action) {
       const nativeAction = (name) => postApi('/api/e88/native/action', { action: name });
@@ -1281,7 +1281,7 @@
       e88SetSend(`${ok ? 'ok' : 'falha'}: ${action}${ok ? '' : ' ' + detail}`);
       if (ok && action === 'gear_cycle' && $('e88Gear')) {
         const g = $('e88Gear').value;
-        e88SetSend(`Velocidade: gear ${g} (${g === '1' ? 40 : g === '2' ? 60 : 127})`);
+        e88SetSend(`Velocidade: gear ${g} (${g === '1' ? 40 : g === '2' ? 60 : 72})`);
       }
       if (typeof log === 'function') log(`E88 ${action}: ${ok ? 'ok' : 'falha ' + detail}`, ok ? 'INFO' : 'WARN');
     }
@@ -4111,7 +4111,7 @@
             <button id="e88MainRtl" title="Retorno automático (flag 0x20)">🏠 RETORNO</button>
             <button id="e88MainStop" title="Stop flight (08 01)">⏹ PARAR VOO</button>
             <button id="e88MainHover" title="Pairar: solta os sticks/neutro (mantém altitude no E88)">✋ PAIRAR</button>
-            <button id="e88QuickGear" title="Velocidade / gear do E88 (1=40, 2=60, 3=127)">⚡ VELOCIDADE 3 (127)</button>
+            <button id="e88QuickGear" title="Velocidade / gear do E88 (1=40, 2=60, 3=72; faixa dos eixos 50..200)">⚡ VELOCIDADE 3 (72)</button>
           </div>
           <div class="e88-mini-row" style="grid-template-columns:repeat(3,1fr);margin-top:4px" title="Trim yaw e reset">
             <button id="e88MainYawL" title="Trim yaw esquerda (yaw -)">YAW ↺</button>
@@ -4143,7 +4143,7 @@
           </label>
           <label>Host <input id="e88Host" value="192.168.1.1" /></label>
           <label>Porta <input id="e88Port" type="number" value="7099" /></label>
-          <label>Gear <select id="e88Gear"><option value="1">1 (40)</option><option value="2">2 (60)</option><option value="3">3 (127)</option></select></label>
+          <label>Gear <select id="e88Gear"><option value="1">1 (40)</option><option value="2">2 (60)</option><option value="3">3 (72)</option></select></label>
         </div>
         <div class="grid2">
           <label>Transporte dos comandos

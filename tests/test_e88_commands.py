@@ -221,7 +221,6 @@ def test_axis_direction_legacy9_sem_inversao():
                    allow_flight_commands=True, transport="c3", rate_hz=25, gear=3)
     link.set_rc(0.5, 0.5, 0.5, 0.5)  # direita, frente, cima, direita
     time.sleep(0.12)
-    link.shutdown()
     frames = [f for f in sent if len(f) == 9 and f[0] == 0x03 and f[1] == 0x66]
     assert frames
     f = frames[-1]
@@ -229,6 +228,17 @@ def test_axis_direction_legacy9_sem_inversao():
     assert f[3] > 0x80  # pitch frente (avancar)
     assert f[4] > 0x80  # throttle cima
     assert f[5] > 0x80  # yaw direita
+    # fundo do curso (roll esquerdo etc.) tem que ficar na faixa valida 50..200
+    sent.clear()
+    link.set_rc(-1.0, -1.0, 0.0, -1.0)
+    time.sleep(0.12)
+    link.shutdown()
+    frames = [f for f in sent if len(f) == 9 and f[0] == 0x03 and f[1] == 0x66]
+    assert frames
+    f = frames[-1]
+    assert 50 <= f[2] < 0x80  # roll esquerda (nao pode virar 0x01)
+    assert 50 <= f[3] < 0x80  # pitch tras
+    assert 50 <= f[5] < 0x80  # yaw esquerda
 
 
 def test_unlock_endpoint_arms_and_sends_unlock_flag():

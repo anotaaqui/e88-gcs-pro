@@ -88,20 +88,62 @@ class VideoSourceManager:
             self.last_error = None
         cap = None
         last_t = time.monotonic()
+        # Timeout curto de abertura/leitura: sem isso o VideoCapture fica ~30s preso
+        # tentando conectar quando o Wi-Fi do drone ainda nao esta acessivel.
+        params = None
         try:
-            cap = cv2.VideoCapture(url, cv2.CAP_FFMPEG)
-            if not cap.isOpened():
-                # Uma nova tentativa simples (algumas câmeras demoram a responder)
-                cap.release()
-                cap = cv2.VideoCapture(url, cv2.CAP_FFMPEG)
-            if not cap.isOpened():
-                raise RuntimeError(f"Não foi possível abrir a fonte de vídeo: {url}")
+            if hasattr(cv2, "CAP_PROP_OPEN_TIMEOUT_MSEC") and hasattr(cv2, "CAP_PROP_READ_TIMEOUT_MSEC"):
+                params = [int(cv2.CAP_PROP_OPEN_TIMEOUT_MSEC), 4000,
+                          int(cv2.CAP_PROP_READ_TIMEOUT_MSEC), 4000]
+        except Exception:
+            params = None
+
+        def open_cap():
+            if params is not None:
+                return cv2.VideoCapture(url, cv2.CAP_FFMPEG, params)
+            return cv2.VideoCapture(url, cv2.CAP_FFMPEG)
+
+        try:
+            # Reconecta sozinho: se o stream cair ou o Wi-Fi do drone reconectar,
+            # a captura volta sem precisar reiniciar o app/botao.
             while not self._stop.is_set():
-                ok, frame = cap.read()
+                if cap is None:
+                    try:
+                        cap = open_cap()
+                        if not cap.isOpened():
+                            try:
+                                cap.release()
+                            except Exception:
+                                pass
+                            cap = None
+                            with self._lock:
+                                self.last_error = f"Não foi possível abrir a fonte de vídeo: {url}"
+                            self._stop.wait(1.5)
+                            continue
+                        with self._lock:
+                            self.last_error = None
+                    except Exception as exc:
+                        cap = None
+                        with self._lock:
+                            self.last_error = str(exc)
+                        self._stop.wait(1.5)
+                        continue
+                try:
+                    ok, frame = cap.read()
+                except Exception as exc:
+                    ok, frame = False, None
+                    with self._lock:
+                        self.last_error = str(exc)
                 if not ok or frame is None:
                     if self._stop.is_set():
                         break
-                    time.sleep(0.05)
+                    # stream caiu/terminou: libera e reabre
+                    try:
+                        cap.release()
+                    except Exception:
+                        pass
+                    cap = None
+                    self._stop.wait(0.3)
                     continue
                 ok_jpg, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
                 if not ok_jpg:
@@ -116,9 +158,6 @@ class VideoSourceManager:
                     if dt > 0:
                         inst = 1.0 / dt
                         self.fps = inst if self.fps <= 0 else (0.85 * self.fps + 0.15 * inst)
-        except Exception as exc:
-            with self._lock:
-                self.last_error = str(exc)
         finally:
             try:
                 if cap is not None:
