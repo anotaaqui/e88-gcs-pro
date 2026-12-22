@@ -1,5 +1,9 @@
 # Changelog — E88 GCS Pro
 
+## 0.9.16 (2026-12-22)
+
+- Controle E88 em painel próprio "Controle E88 — Simulado" (janela do workspace aberta por padrão e em destaque), com botao "Controle E88" na barra superior: GUI do controle com LED de link, 2 joysticks grandes (throttle/yaw e pitch/roll), botoes LIGAR/PAREAR, DECOLAR, POUSAR, EMERGENCIA, Pairar, RTL, Calib., Camera, Headless, Alt. hold, Flip, Stop flight e Neutro; config do link nativo e mapeamento teclado/gamepad no banco.
+
 ## 0.9.15 (2026-12-22)
 
 - Aba "Controle E88": 2 sticks virtuais (throttle/yaw e pitch/roll), botoes de acao do protocolo nativo, configuracao do link (perfil/host/porta/gear/deadman/allow_flight) e mapeamento de teclado e gamepad por funcao.

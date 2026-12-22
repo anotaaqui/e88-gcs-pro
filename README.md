@@ -1,4 +1,10 @@
-# E88 GCS Pro v49 (0.9.15)
+# E88 GCS Pro v49 (0.9.16)
+
+## 0.9.16 — Painel próprio “Controle E88” com a GUI do controle
+
+- O Controle E88 deixou de ficar escondido dentro de uma aba do painel Controle & Subsistemas e virou uma **janela própria “Controle E88 — Simulado”** no workspace, aberta por padrão em destaque (e botão **🎮 Controle E88** na barra superior + botão Recolher).
+- **GUI do controle:** corpo do controle com logo E88 PRO, LED de link, dois joysticks grandes (150 px) arrastáveis — esquerdo Throttle/Yaw, direito Pitch/Roll — e botões no formato do controle: **⏻ LIGAR / PAREAR**, **▲ DECOLAR**, **▼ POUSAR**, **■ EMERGÊNCIA**, mini fileira Pairar/RTL/Calib., e Câmera/Headless/Alt. hold/Flip/Stop flight/Neutro. Extras por perfil (Lock/Unlock/entrar-sair Wi-Fi) aparecem abaixo conforme as capabilities.
+- Configuração do link nativo (perfil/host/porta/gear/deadman/permitir voo) no topo do painel, com LED LINK ON/OFF e contagem tx/rx. Mapeamento de teclado/gamepad continua salvo no banco (`/api/e88/remote/bindings`).
 
 ## 0.9.15 — Aba “Controle E88” simulado (sticks + botões + teclado/gamepad no banco) e Ligar/Parear
 
