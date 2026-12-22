@@ -535,6 +535,48 @@ class DenseSurfaceBuilder:
         with self._lock:
             return {"vertices": len(self._vertices), "faces": len(self._faces), "rev": self.rev}
 
+    def serialize_state(self) -> dict:
+        """Estado completo p/ persistencia (sobreviver a restart): vertices/cores/faces/rev."""
+        with self._lock:
+            return {"version": 1, "voxel_m": self.voxel_m, "max_vertices": self.max_vertices,
+                    "max_faces": self.max_faces, "default_max_edge_m": self.default_max_edge_m,
+                    "vertices": [list(v) for v in self._vertices],
+                    "colors": [list(c) for c in self._colors],
+                    "faces": [list(f) for f in self._faces], "rev": int(self.rev)}
+
+    def restore_state(self, data: dict) -> bool:
+        """Restaura o estado serializado (reconstrói indice de voxels e chaves de faces)."""
+        try:
+            if not isinstance(data, dict):
+                return False
+            verts = data.get("vertices") or []
+            cols = data.get("colors") or []
+            faces = data.get("faces") or []
+            if len(cols) != len(verts):
+                return False
+            clean_faces: list[list[int]] = []
+            for f in faces:
+                if isinstance(f, (list, tuple)) and len(f) == 3 and all(
+                        isinstance(int(i), int) and 0 <= int(i) < len(verts) for i in f):
+                    clean_faces.append([int(f[0]), int(f[1]), int(f[2])])
+            with self._lock:
+                self._vertices = [[float(v[0]), float(v[1]), float(v[2])] for v in verts]
+                self._colors = [[int(c[0]), int(c[1]), int(c[2])] for c in cols]
+                self._faces = clean_faces
+                self._vindex = {}
+                for idx, v in enumerate(self._vertices):
+                    k = (int(round(v[0] / self.voxel_m)), int(round(v[1] / self.voxel_m)),
+                         int(round(v[2] / self.voxel_m)))
+                    self._vindex.setdefault(k, idx)
+                self._fkeys = {tuple(sorted(f)) for f in self._faces}
+                try:
+                    self.rev = int(data.get("rev", 0) or 0)
+                except Exception:
+                    self.rev = 0
+            return True
+        except Exception:
+            return False
+
     def _vid(self, p: dict) -> int:
         x, y, z = float(p["x"]), float(p["y"]), float(p["z"])
         k = (int(round(x / self.voxel_m)), int(round(y / self.voxel_m)), int(round(z / self.voxel_m)))

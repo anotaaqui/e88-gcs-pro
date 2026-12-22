@@ -89,6 +89,48 @@ _pair_task: asyncio.Task | None = None
 
 def _current_mesh_rev() -> int:
     return dense_surface.rev if dense_surface.has_faces() else controller.slam._mesh_rev
+
+
+def _dense_mesh_path() -> Path:
+    return Path(DATA_DIR) / "dense_mesh.json.gz"
+
+
+_last_dense_persist = 0.0
+
+
+def _persist_dense_mesh(force: bool = False) -> None:
+    """Salva a malha densa (gz) p/ sobreviver ao restart; throttle de 5 s salvo force."""
+    global _last_dense_persist
+    import gzip as _gzip
+    import time as _time
+    now = _time.monotonic()
+    if not force and now - _last_dense_persist < 5.0:
+        return
+    try:
+        data = dense_surface.serialize_state()
+        path = _dense_mesh_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        with _gzip.open(tmp, "wt", encoding="utf-8") as f:
+            json.dump(data, f, separators=(",", ":"))
+        tmp.replace(path)
+        _last_dense_persist = now
+    except Exception:
+        pass
+
+
+def _restore_dense_mesh() -> bool:
+    """Restaura a malha densa salva (faces voltam apos restart, sem remapear)."""
+    import gzip as _gzip
+    path = _dense_mesh_path()
+    if not path.is_file():
+        return False
+    try:
+        with _gzip.open(path, "rt", encoding="utf-8") as f:
+            data = json.load(f)
+        return bool(dense_surface.restore_state(data))
+    except Exception:
+        return False
 # YOLOE-26n-seg na imagem -> âncoras visuais com volumetria (bbox 2D <-> caixa 3D).
 yoloe_finder = YoloeAnchorFinder()
 _last_depth_frame_ts: float = 0.0
@@ -162,6 +204,10 @@ if isinstance(_saved_dyn, dict):
         controller.restore_dynamic_state(_saved_dyn)
     except Exception:
         pass
+try:
+    _restore_dense_mesh()
+except Exception:
+    pass
 _saved_loc = db.get_kv("manual_location")
 if isinstance(_saved_loc, dict) and "lat" in _saved_loc and "lon" in _saved_loc:
     # Hidrata no MESMO lugar que o fix manual usa (controller.state.ref_*).
@@ -412,6 +458,7 @@ async def _status_ticker() -> None:
             if msig != last_model_sig:
                 last_model_sig = msig
                 _sse_publish("model", model)
+            _maybe_persist_dynamic()
         except Exception:
             pass
 
@@ -495,6 +542,7 @@ def _maybe_persist_dynamic(force: bool = False) -> None:
         db.set_kv("dynamic_state", controller.dynamic_state_dict())
         controller.dynamic_dirty = False
         _last_dynamic_persist = now
+        _persist_dense_mesh()
     except Exception:
         pass
 
@@ -608,6 +656,8 @@ def _run_depth_yolo(image_bgr, pose: dict, force_yolo: bool = False) -> dict:
                                              controller.state.ref_alt or 0.0, image_size=(w, h))
             out["anchors_fixed"] = fixed
     if out["cloud_added"] or out["anchors_fixed"] or (out.get("dense_mesh") or {}).get("faces_added"):
+        _maybe_persist_dynamic()
+        _persist_dense_mesh()
         _sse_publish("model", _model3d_payload())
     return out
 
@@ -795,6 +845,8 @@ def _run_pair_yolo(img1_bgr, img2_bgr, pose1: dict, pose2: dict, b_cmd_m: float,
 
     out["ok"] = True
     if out["cloud_added"] or out["anchors_fixed"] or (out.get("dense_mesh") or {}).get("faces_added"):
+        _maybe_persist_dynamic()
+        _persist_dense_mesh()
         _sse_publish("model", _model3d_payload())
     return out
 
@@ -1034,6 +1086,7 @@ async def on_startup() -> None:
 @app.on_event("shutdown")
 async def on_shutdown() -> None:
     _maybe_persist_dynamic(force=True)
+    _persist_dense_mesh(force=True)
     try:
         video_source.stop()
     except Exception:
@@ -1416,6 +1469,7 @@ def api_scenes_save(req: SceneSaveRequest) -> dict:
 @app.post("/api/scenes/load")
 def api_scenes_load(req: SceneLoadRequest) -> dict:
     dense_surface.clear()
+    _persist_dense_mesh(force=True)
     res = controller.load_and_localize_scene(req.name, ranges=req.ranges or None)
     if res is None:
         raise HTTPException(status_code=404, detail="Scene not found")

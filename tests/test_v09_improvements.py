@@ -72,6 +72,69 @@ def test_faces_toggle_actually_loads_mesh():
     trecho = html[i:i + 400]
     assert "refreshMapData()" in trecho
     assert "max_faces=30000" in html
+    assert "showFaces: true" in html  # faces visiveis por padrao ao abrir o app
+
+
+def _grid_points(step=2, n=6):
+    return [{"x": (gx - n / 2) * 0.1, "y": 3.0, "z": -(gy - n / 2) * 0.1,
+             "r": 200, "g": 100, "b": 50, "u": gx * step + 1, "v": gy * step + 1,
+             "gu": gx * step + 1, "gv": gy * step + 1} for gy in range(n) for gx in range(n)]
+
+
+def test_dense_builder_state_roundtrip():
+    from e88_gcs.depth_sources import DenseSurfaceBuilder
+    b = DenseSurfaceBuilder(voxel_m=0.05)
+    r = b.add_frame(_grid_points(), step_px=2, max_edge_m=1.0)
+    assert r["faces_added"] == 50
+    data = b.serialize_state()
+    b2 = DenseSurfaceBuilder(voxel_m=0.05)
+    assert b2.restore_state(data) is True
+    assert b2.counts() == b.counts()
+    assert b2.mesh(max_faces=1000)["face_count"] == 50
+    # dedupe continua apos restore (mesmo frame nao duplica faces)
+    assert b2.add_frame(_grid_points(), step_px=2, max_edge_m=1.0)["faces_added"] == 0
+
+
+def test_dense_mesh_persist_restore_files(tmp_path, monkeypatch):
+    from e88_gcs import server
+    orig = server.dense_surface.serialize_state()
+    try:
+        monkeypatch.setattr(server, "DATA_DIR", str(tmp_path))
+        server.dense_surface.clear()
+        server.dense_surface.add_frame(_grid_points(), step_px=2, max_edge_m=1.0)
+        assert server.dense_surface.has_faces()
+        server._persist_dense_mesh(force=True)
+        assert (tmp_path / "dense_mesh.json.gz").is_file()
+        server.dense_surface.clear()
+        assert not server.dense_surface.has_faces()
+        assert server._restore_dense_mesh() is True
+        assert server.dense_surface.has_faces()
+        assert server.dense_surface.counts()["faces"] == 50
+    finally:
+        server.dense_surface.restore_state(orig)
+
+
+def test_ekf_state_roundtrip_and_dynamic_cloud_persists(tmp_path):
+    # Regressao: dynamic_state_dict chamava ekf.state_dict() inexistente -> a persistencia da
+    # nuvem falhava em silencio (_maybe_persist_dynamic) e o restore nem chegava ao SLAM.
+    from e88_gcs.ekf import SensorFusionEKF
+    from e88_gcs.vehicle_bridge import VehicleController
+    from e88_gcs.slam import CloudPoint
+
+    ekf = SensorFusionEKF()
+    ekf.set_position_enu(3.0, 7.0, 1.6, cov=1.2)
+    ekf.x[6], ekf.x[7] = 0.4, -0.2
+    ekf2 = SensorFusionEKF()
+    assert ekf2.restore_state(ekf.state_dict()) is True
+    assert ekf2.x == ekf.x and ekf2.initialized_pos is True
+
+    c = VehicleController(data_dir=tmp_path)
+    c.slam.ingest_cloud_points([CloudPoint(x=1.0, y=2.0, z=0.5, r=10, g=20, b=30)])
+    data = c.dynamic_state_dict()  # nao pode lancar (era AttributeError)
+    assert len(data["slam"]["cloud"]) == 1
+    c2 = VehicleController(data_dir=tmp_path / "outro")
+    assert c2.restore_dynamic_state(data) is True
+    assert len(c2.slam.cloud) == 1
 
 
 def test_esp32_bbox_refs_only_vectors():

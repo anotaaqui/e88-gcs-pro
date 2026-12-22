@@ -1,4 +1,11 @@
-# E88 GCS Pro v49 (0.9.0)
+# E88 GCS Pro v49 (0.9.1)
+
+## 0.9.1 — Faces persistidas e visíveis ao abrir o app (correção)
+
+- **Malha densa persistida** em `data/dense_mesh.json.gz` (`DenseSurfaceBuilder.serialize_state/restore_state`), salva junto do estado dinâmico (ticker, frames do depth/par, shutdown) e restaurada no startup — as faces sobrevivem ao restart sem remapear. Carregar cena limpa a malha e persiste o vazio.
+- **Persistência da nuvem corrigida:** implementados `SensorFusionEKF.state_dict/restore_state` (não existiam; `dynamic_state_dict()` lançava `AttributeError` e a persistência falhava em silêncio) e restore por seção em `restore_dynamic_state`. O ticker chama `_maybe_persist_dynamic()` a cada ciclo (throttle 5 s), então mapeamento só via API também persiste.
+- **Frontend:** Faces ligada por padrão ao abrir (botão verde + fetch automático da malha), toggles Nuvem/Faces e POV+Modelo buscam os dados ao ligar (`refreshMapData`), malha com opacidade 0,85.
+- Verificado na 183: após remapear e reiniciar, nuvem (743 pts) e malha (57.039 faces) restauradas; ao recarregar a página, Faces já nasce ligada e a malha é buscada automaticamente.
 
 ## 0.9.0 — Melhorias validadas no KITTI: grade densa, FOV configurável, YOLOE em tiles + 29 classes, volumetria por cluster e vetores de bbox para o ESP32‑S3
 

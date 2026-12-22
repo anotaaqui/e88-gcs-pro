@@ -167,6 +167,42 @@ class SensorFusionEKF:
         self.last_nis = res.nis
         self.last_gate_ok = res.accepted
 
+    def state_dict(self) -> dict:
+        """Estado serializavel p/ persistencia (dynamic_state)."""
+        return {
+            "x": [float(v) for v in self.x],
+            "p": [float(v) for v in self.p],
+            "r_flow": float(self.r_flow),
+            "r_anc": float(self.r_anc),
+            "r_gps": float(self.r_gps),
+            "initialized_pos": bool(self.initialized_pos),
+            "last_nis": float(self.last_nis),
+            "last_gate_ok": bool(self.last_gate_ok),
+        }
+
+    def restore_state(self, data: dict) -> bool:
+        try:
+            if not isinstance(data, dict):
+                return False
+            x = [float(v) for v in data["x"]]
+            p = [float(v) for v in data["p"]]
+            if len(x) != 8 or len(p) != 8 or not all(math.isfinite(v) for v in x + p):
+                return False
+            self.x = x
+            self.p = [max(0.0, v) for v in p]
+            if "r_flow" in data:
+                self.r_flow = max(1e-4, float(data["r_flow"]))
+            if "r_anc" in data:
+                self.r_anc = max(1e-4, float(data["r_anc"]))
+            if "r_gps" in data:
+                self.r_gps = max(1e-2, float(data["r_gps"]))
+            self.initialized_pos = bool(data.get("initialized_pos", False))
+            self.last_nis = float(data.get("last_nis", 0.0) or 0.0)
+            self.last_gate_ok = bool(data.get("last_gate_ok", False))
+            return True
+        except Exception:
+            return False
+
     def snapshot(self) -> dict[str, float | bool]:
         return {
             "roll_deg": round(self.x[0], 2),

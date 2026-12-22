@@ -1,5 +1,13 @@
 # Changelog — E88 GCS Pro
 
+## 0.9.1 (2026-12-22)
+
+- Corrige as faces na tela: o toggle Faces/Nuvem e o POV+Modelo agora buscam a malha (`refreshMapData`) ao ligar; faces ligadas por padrao ao abrir o app (botao verde + fetch automatico); opacidade da malha 0,85.
+- Persiste a malha densa (`data/dense_mesh.json.gz`, gzip) e restaura no startup — faces sobrevivem ao restart sem remapear; scene load limpa e persiste vazio.
+- Persiste nuvem/EKF/mapper tambem sem telemetria: ticker chama `_maybe_persist_dynamic()` e `_run_depth_yolo`/`_run_pair_yolo` persistem apos cada frame/par.
+- Corrige a causa raiz da nuvem perdida: `SensorFusionEKF.state_dict/restore_state` implementados (nao existiam — `dynamic_state_dict()` lancava AttributeError e a persistencia falhava em silencio); `restore_dynamic_state` reforçado por secao (EKF/SLAM/celulas isolados).
+- Testes: roundtrip EKF + nuvem, persistencia da malha em arquivo, toggle Faces busca a malha. Suite 59 passed (2 falhas pre-existentes).
+
 ## 0.9.0 (2026-12-22)
 
 - Grade densa: sample_step_px padrao 4, max_depth_m 50, DenseSurfaceBuilder voxel 0,06 e aresta binocular 1,0 m.

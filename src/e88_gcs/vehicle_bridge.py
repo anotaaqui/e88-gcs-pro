@@ -555,16 +555,23 @@ class VehicleController:
 
     def restore_dynamic_state(self, data: dict) -> bool:
         ok = False
+        # Cada secao isolada: a falha de uma (ex.: EKF) nao pode impedir o restore da nuvem/SLAM.
         try:
             if isinstance(data.get("ekf"), dict):
                 ok = self.ekf.restore_state(data["ekf"]) or ok
+        except Exception:
+            pass
+        try:
             if isinstance(data.get("slam"), dict):
                 ok = self.slam.restore(data["slam"]) or ok
+        except Exception:
+            pass
+        try:
             cells = data.get("mapper_cells")
             if isinstance(cells, list) and cells:
                 self.mapper.import_cells(cells)
                 ok = True
         except Exception:
-            return ok
+            pass
         self.dynamic_dirty = False
         return ok

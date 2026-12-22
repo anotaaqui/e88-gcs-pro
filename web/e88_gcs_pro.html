@@ -311,7 +311,7 @@
             <span class="panel-title">Cenário 3D & Câmera UDP</span>
             <div class="panel-tools">
               <button id="btnToggleCloud" class="ok">Nuvem</button>
-              <button id="btnToggleFaces">Faces</button>
+              <button id="btnToggleFaces" class="ok">Faces</button>
               <button id="btnPovModel" class="primary" title="POV da câmera do drone com sobreposição do modelo 3D rastreado (cena mapeada)">POV + Modelo</button>
               <select id="camNavMode">
                 <option value="orbit">Orbit 3D</option>
@@ -648,7 +648,7 @@
       originSet: false,
       autoOrigin: true,
       showCloud: true,
-      showFaces: false,
+      showFaces: true,
       ekfPose: null,
       activeScene: null,
       wifiNav: true,
@@ -1570,7 +1570,7 @@
               geo.setAttribute('position', new THREE.Float32BufferAttribute(triPos, 3));
               geo.setAttribute('color', new THREE.Float32BufferAttribute(triCol, 3));
               geo.computeVertexNormals();
-              meshSurfaceObj = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ vertexColors: true, side: THREE.DoubleSide, transparent: true, opacity: 0.65 }));
+              meshSurfaceObj = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ vertexColors: true, side: THREE.DoubleSide, transparent: true, opacity: 0.85 }));
               meshSurfaceObj.visible = state.showFaces;
               scene3d.add(meshSurfaceObj);
               state.meshRev = rev;
