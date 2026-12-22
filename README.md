@@ -1,4 +1,10 @@
-# E88 GCS Pro v49 (0.9.20)
+# E88 GCS Pro v49 (0.9.21)
+
+## 0.9.21 — Conectar em 1 clique no bridge C3 (selecionar rede → Conectar → link E88 automático)
+
+- Botão **Conectar** na janela de configuração: usa a rede escolhida no seletor **Redes vistas pelo C3** (ou o SSID digitado), conecta a serial COM6 automaticamente, manda `bridge_config`, aguarda o C3 ficar `CONECTADO` (até 20 s, aparece no OLED e no front) e em seguida **liga o link E88 com transporte Bridge C3 USB** automaticamente (perfil/host/porta/gear/deadman atuais).
+- Ao abrir a janela de configuração o C3 é conectado sozinho e, se não houver lista de redes, um scan é disparado automaticamente (atualiza a cada 20 s se vazio).
+- Mensagens de estado no campo **Envio** e no console (conectando, conectado com IP, link ligado; ou falha de senha/rede).
 
 ## 0.9.20 — Bridge C3 com scan de Wi‑Fi do drone + duas janelas visíveis
 

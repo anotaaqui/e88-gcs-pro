@@ -1,5 +1,9 @@
 # Changelog — E88 GCS Pro
 
+## 0.9.21 (2026-12-22)
+
+- Fluxo Conectar em 1 clique: selecionar rede do C3 -> Conectar -> serial COM6 automatica -> bridge_config -> aguarda CONECTADO -> liga link E88 automaticamente com transporte c3; scan automatico ao abrir config se lista vazia.
+
 ## 0.9.20 (2026-12-22)
 
 - Bridge C3 com scan Wi-Fi: firmware wifi_scan_bridge/bridge_wifi_list; POST /api/c3/bridge/scan; seletor "Redes vistas pelo C3" na janela de configuracao com auto-selecao de rede E88; janela de configuracao visivel por padrao (layout v4) ao lado do controle.

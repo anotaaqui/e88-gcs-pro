@@ -1281,6 +1281,22 @@
     }
     let e88BenchOn = false;
     let e88BridgeNearby = [];
+    let e88AutoScanAt = 0;
+    async function e88WaitBridgeConnected(maxS = 20) {
+      const t0 = Date.now();
+      while (Date.now() - t0 < maxS * 1000) {
+        await new Promise(res => setTimeout(res, 600));
+        try {
+          const r = await fetch(`${apiBase()}/api/c3/bridge/status`); if (!r.ok) continue;
+          const d = await r.json(), b = d.bridge || {};
+          if (b.mode === 'e88_bridge' && b.state === 'connected' && b.wifi) return b;
+          if (b.mode === 'e88_bridge' && b.state === 'disconnected') {
+            e88SetSend(`C3 não conectou em ${b.ssid || ''} — confira a senha/rede`); return null;
+          }
+        } catch {}
+      }
+      return null;
+    }
     async function e88LoadBridgeStatus() {
       try {
         const r = await fetch(`${apiBase()}/api/c3/bridge/status`); if (!r.ok) return;
@@ -1293,6 +1309,10 @@
         }
         if ($('e88BridgeStatus')) $('e88BridgeStatus').innerHTML = `<div class="k">Bridge C3</div><div class="v">${txt}</div>`;
         const near = Array.isArray(d.wifi_nearby) ? d.wifi_nearby : [];
+        if (ser.connected && !near.length && Date.now() - e88AutoScanAt > 20000) {
+          e88AutoScanAt = Date.now();
+          postApi('/api/c3/bridge/scan', {}).catch(() => {});
+        }
         if (near.length) {
           e88BridgeNearby = near;
           const sel = $('e88BridgeScanSel');
@@ -1380,6 +1400,7 @@
       const openCfg = () => {
         const p = $('boxE88Cfg');
         if (p) { p.classList.remove('collapsed'); if (typeof window.__e88BringToFront === 'function') window.__e88BringToFront(p); }
+        e88EnsureC3Serial().then(() => e88LoadBridgeStatus());
       };
       if ($('btnOpenE88Cfg')) $('btnOpenE88Cfg').onclick = openCfg;
       if ($('btnOpenE88CfgTop')) $('btnOpenE88CfgTop').onclick = openCfg;
@@ -1396,19 +1417,35 @@
         if (r.ok) { setTimeout(() => { e88LoadBridgeStatus(); }, 3000); }
       };
       if ($('e88BridgeApply')) $('e88BridgeApply').onclick = async () => {
+        let ssid = ($('e88BridgeScanSel') && $('e88BridgeScanSel').value) || ($('e88BridgeSsid').value || '').trim();
+        if (!ssid) { e88SetSend('Escolha uma rede na lista (ou digite o SSID)'); return; }
+        $('e88BridgeSsid').value = ssid;
         const conn = await e88EnsureC3Serial();
         if (!conn.ok) { e88SetSend('C3 serial: ' + (conn.error || 'falha')); if (typeof log === 'function') log('C3 serial: ' + (conn.error || 'falha'), 'WARN'); return; }
         const body = {
-          ssid: ($('e88BridgeSsid').value || '').trim(), pass: $('e88BridgePass').value || '',
+          ssid, pass: $('e88BridgePass').value || '',
           host: ($('e88Host').value || '').trim() || undefined,
           port: Number(($('e88BridgeCmdPort') && $('e88BridgeCmdPort').value) || 7099),
           video_port: Number(($('e88BridgeVideoPort') && $('e88BridgeVideoPort').value) || 8888),
         };
-        if (!body.ssid) { e88SetSend('Informe o SSID do Wi-Fi do drone'); return; }
         const r = await postApi('/api/c3/bridge/config', body);
-        if (r.ok && r.data && r.data.sent) { e88SetSend(`C3 bridge configurado: ${body.ssid} → ${body.host || '?'}:${body.port}`); if (typeof log === 'function') log(`C3 bridge: conectando em ${body.ssid} (vídeo ${body.video_port})`, 'INFO'); }
-        else { e88SetSend('Falha ao configurar bridge C3'); }
-        e88LoadBridgeStatus();
+        if (!(r.ok && r.data && r.data.sent)) { e88SetSend('Falha ao falar com o C3'); return; }
+        e88SetSend(`Conectando C3 em ${ssid}...`);
+        if (typeof log === 'function') log(`C3 bridge: conectando em ${ssid} (vídeo ${body.video_port})`, 'INFO');
+        const b = await e88WaitBridgeConnected(20);
+        if (!b) { e88LoadBridgeStatus(); return; }
+        // Fluxo automatico: bridge conectado -> liga o link E88 via C3 USB
+        const linkBody = {
+          enabled: true, transport: 'c3', profile: $('e88Profile').value, host: ($('e88Host').value || '').trim(),
+          port: Number($('e88Port').value || 7099), gear: Number($('e88Gear').value || 1),
+          deadman: !!$('e88Deadman').checked, allow_flight_commands: !!$('e88AllowFlight').checked,
+        };
+        const lr = await postApi('/api/e88/native/config', linkBody);
+        if ($('e88Transport')) $('e88Transport').value = 'c3';
+        e88SetSend(`Conectado: ${b.ssid || ssid} · IP ${b.ip || '?'} · link E88 via bridge C3 ${lr.ok ? 'LIGADO' : 'falhou'}`);
+        if (typeof log === 'function') log(`Bridge C3 CONECTADO em ${b.ssid || ssid} (IP ${b.ip || '?'}) — link E88 via C3 ${lr.ok ? 'ligado' : 'falhou'}`, 'INFO');
+        await e88LoadLinkStatus();
+        await e88LoadBridgeStatus();
       };
       if ($('e88BridgeTest')) $('e88BridgeTest').onclick = async () => {
         const conn = await e88EnsureC3Serial();
@@ -1421,6 +1458,7 @@
       };
       e88LoadLinkStatus();
       e88LoadBridgeStatus();
+      e88EnsureC3Serial().then(() => e88LoadBridgeStatus());
       setInterval(e88LoadLinkStatus, 3000);
       setInterval(e88LoadBridgeStatus, 3000);
       setInterval(e88Poll, 50);
@@ -3988,7 +4026,7 @@
           <label>Porta UDP vídeo <input id="e88BridgeVideoPort" type="number" value="8888" /></label>
         </div>
         <div class="grid2">
-          <button id="e88BridgeApply" class="primary" title="Conecta a serial do C3 e manda o C3 entrar no Wi-Fi do drone como bridge">Conectar C3 ao Wi-Fi do drone</button>
+          <button id="e88BridgeApply" class="primary" title="Conecta a serial do C3, entra no Wi-Fi escolhido e liga o link E88 pelo bridge C3 automaticamente">Conectar</button>
           <button id="e88BridgeTest" title="Liga/desliga a função telemetry_test do firmware do C3 (somente teste)">Teste telemetria C3: OFF</button>
         </div>
         <div id="e88BridgeStatus" class="kv"><div class="k">Bridge C3</div><div class="v">serial desconectada</div></div>
