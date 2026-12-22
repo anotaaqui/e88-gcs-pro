@@ -1,4 +1,16 @@
-# E88 GCS Pro v49 (0.6.0)
+# E88 GCS Pro v49 (0.6.1)
+
+## 0.6.1 — Reconhecimento de localidade com ONNX Runtime (embedding CNN)
+
+- `place_recognition.py`: extração do embedding 1024‑d exportada para ONNX (`models/place_mobilenet_v3_small_embed.onnx`, 1 saída `embedding` já no penúltimo bloco `relu(classifier[0](avgpool(features(x))))`), executada pelo **ONNX Runtime** (`_OrtBackend`, pré‑processamento igual ao torchvision: PIL resize 256 → center crop 224 → ImageNet normalize → NCHW, TTA flip).
+- Seleção automática de backend: `E88_PLACE_BACKEND=auto` (default) → **ONNX Runtime** se disponível/exportável → PyTorch → fallback vetorial (Gabor). `E88_PLACE_THREADS` limita threads (default: 1 thread em CPU ≤4 lógicos, 2 acima); `E88_PLACE_ONNX` sobrescreve o caminho do modelo.
+- Acurácia: **idêntica** ao PyTorch na avaliação com 48 fotos reais de 6 locais (split 21/24 = 87,5% top‑1); equivalência de embeddings cosseno médio 0,998 (mín. 0,994).
+- Performance por imagem (embed TTA 2 passadas, CPU):
+  - Local 4 threads: ORT ~75 ms ≈ PyTorch ~73,5 ms.
+  - **183 (i5‑2410M 2C/4T, sob carga): ORT 1 thread ≈ 63 ms** (mediana 62 ms) vs PyTorch 1.632–1.952 ms (**~26× mais rápido**). Round‑trip `/api/place/recognize` ao vivo caiu de mediana 5,8 s para ~225 ms.
+- `/api/place/status` passa a informar `runtime: ort|torch|fallback`, `onnx_threads` e `onnx_model`.
+
+## 0.6.0 — Sem navegação por SLAM visual; mapear/reconhecer + Wi‑Fi/CNN opcionais no Kalman
 
 ## 0.6.0 — Sem navegação por SLAM visual; mapear/reconhecer + Wi‑Fi/CNN opcionais no Kalman
 

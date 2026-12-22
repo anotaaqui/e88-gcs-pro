@@ -6,3 +6,4 @@ data/
 logs/
 *.bak-*
 _backup_*/
+models/*.onnx

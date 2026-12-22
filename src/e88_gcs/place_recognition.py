@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import json
 import math
+import os
 import re
 import threading
 import time
@@ -21,6 +22,126 @@ import numpy as np
 
 _SAFE = re.compile(r"[^a-zA-Z0-9_-]+")
 EMBED_DIM_MOBILENET = 1024  # penúltimo bloco (classifier[0] após avgpool do MobileNetV3-Small)
+_IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+_IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+_onnx_export_lock = threading.Lock()
+
+
+def _default_onnx_path() -> Path:
+    env = os.environ.get("E88_PLACE_ONNX", "").strip()
+    if env:
+        return Path(env)
+    return Path(__file__).resolve().parents[2] / "models" / "place_mobilenet_v3_small_embed.onnx"
+
+
+def ensure_embed_onnx(path: Path | None = None) -> Path | None:
+    """Exporta (uma vez) o embedding 1024-d do MobileNetV3-Small para ONNX.
+    O grafo tem 1 saída ("embedding") já no penúltimo bloco — o ORT entrega o vetor direto."""
+    target = Path(path) if path else _default_onnx_path()
+    if target.is_file() and target.stat().st_size > 100_000:
+        return target
+    with _onnx_export_lock:
+        if target.is_file() and target.stat().st_size > 100_000:
+            return target
+        try:
+            import torch
+            from torchvision.models import MobileNet_V3_Small_Weights, mobilenet_v3_small
+
+            class _EmbedNet(torch.nn.Module):
+                def __init__(self, net) -> None:
+                    super().__init__()
+                    self.features = net.features
+                    self.fc = net.classifier[0]
+
+                def forward(self, x):
+                    f = self.features(x)
+                    f = torch.nn.functional.adaptive_avg_pool2d(f, 1).flatten(1)
+                    return torch.nn.functional.relu(self.fc(f))
+
+            net = mobilenet_v3_small(weights=MobileNet_V3_Small_Weights.IMAGENET1K_V1).eval()
+            model = _EmbedNet(net).eval()
+            dummy = torch.randn(1, 3, 224, 224)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp = target.with_name(target.name + ".tmp")
+            kwargs = dict(opset_version=17, input_names=["input"], output_names=["embedding"],
+                          dynamic_axes={"input": {0: "batch"}, "embedding": {0: "batch"}})
+            try:
+                torch.onnx.export(model, dummy, str(tmp), dynamo=False, **kwargs)
+            except TypeError:
+                torch.onnx.export(model, dummy, str(tmp), **kwargs)
+            tmp.replace(target)
+            return target
+        except Exception:
+            return None
+
+
+class _OrtBackend:
+    """Extrator CNN via ONNX Runtime (mesmo embedding 1024-d do PyTorch; TTA flip)."""
+    name = "mobilenet_v3_small_ort"
+
+    def __init__(self) -> None:
+        import onnxruntime as ort
+        path = ensure_embed_onnx()
+        if path is None:
+            raise RuntimeError("ONNX do embedder indisponível (export falhou)")
+        opts = ort.SessionOptions()
+        th_env = os.environ.get("E88_PLACE_THREADS", "").strip()
+        if th_env:
+            threads = max(1, min(8, int(th_env)))
+        else:
+            cpu = os.cpu_count() or 2
+            threads = 1 if cpu <= 4 else 2  # evita contenção/thrashing em CPU pequena/carregada
+        opts.intra_op_num_threads = threads
+        opts.inter_op_num_threads = 1
+        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        self._sess = ort.InferenceSession(str(path), sess_options=opts, providers=["CPUExecutionProvider"])
+        self._input = self._sess.get_inputs()[0].name
+        self._output = self._sess.get_outputs()[0].name
+        out_shape = self._sess.get_outputs()[0].shape
+        self.dim = int(out_shape[-1]) if out_shape and isinstance(out_shape[-1], int) else EMBED_DIM_MOBILENET
+        self.threads = threads
+        self.onnx_path = str(path)
+
+    @staticmethod
+    def _preprocess(image_bgr: np.ndarray) -> np.ndarray:
+        """Igual ao torchvision weights.transforms(): Resize(shorter=256, PIL bilinear) ->
+        CenterCrop(224) -> ToTensor -> Normalize(ImageNet) -> NCHW."""
+        from PIL import Image
+        h, w = image_bgr.shape[:2]
+        rgb = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
+        pil = Image.fromarray(rgb)
+        if h <= w:
+            nh = 256
+            nw = int(256 * w / h)
+        else:
+            nw = 256
+            nh = int(256 * h / w)
+        pil = pil.resize((nw, nh), Image.BILINEAR)
+        top = int(round((nh - 224) / 2.0))
+        left = int(round((nw - 224) / 2.0))
+        pil = pil.crop((left, top, left + 224, top + 224))
+        arr = np.asarray(pil, dtype=np.float32) / 255.0
+        arr = (arr - _IMAGENET_MEAN) / _IMAGENET_STD
+        return np.transpose(arr, (2, 0, 1))[None, ...].astype(np.float32)
+
+    def embed(self, image_bgr: np.ndarray) -> np.ndarray:
+        x = self._preprocess(image_bgr)
+        xf = x[..., ::-1].copy()  # flip horizontal (TTA)
+        try:
+            outs = self._sess.run([self._output], {self._input: np.concatenate([x, xf], axis=0)})[0]
+            v1, v2 = outs[0].astype(np.float32), outs[1].astype(np.float32)
+        except Exception:
+            v1 = self._sess.run([self._output], {self._input: x})[0][0].astype(np.float32)
+            v2 = self._sess.run([self._output], {self._input: xf})[0][0].astype(np.float32)
+        n1 = float(np.linalg.norm(v1))
+        if n1 > 1e-9:
+            v1 = v1 / n1
+        n2 = float(np.linalg.norm(v2))
+        if n2 > 1e-9:
+            v2 = v2 / n2
+        out = v1 + v2
+        n = float(np.linalg.norm(out))
+        return (out / n).astype(np.float32) if n > 1e-9 else out.astype(np.float32)
 
 
 class _TorchBackend:
@@ -111,11 +232,24 @@ class PlaceEmbedder:
     def _ensure(self) -> None:
         if self.backend is not None:
             return
-        try:
-            self.backend = _TorchBackend()
-        except Exception as exc:  # sem torch/torchvision/pesos -> fallback vetorial
-            self.error = f"{type(exc).__name__}: {exc}"
-            self.backend = _FallbackEmbeddingBackend()
+        # Preferência: ONNX Runtime (se exportável/disponível) -> PyTorch -> fallback vetorial.
+        # E88_PLACE_BACKEND=ort|torch|auto (default auto); E88_PLACE_THREADS limita threads.
+        pref = os.environ.get("E88_PLACE_BACKEND", "auto").strip().lower() or "auto"
+        errors: list[str] = []
+        if pref in ("auto", "ort", "onnx", "onnxruntime"):
+            try:
+                self.backend = _OrtBackend()
+                return
+            except Exception as exc:
+                errors.append(f"ort: {type(exc).__name__}: {exc}")
+        if pref in ("auto", "torch", "pytorch"):
+            try:
+                self.backend = _TorchBackend()
+                return
+            except Exception as exc:  # sem torch/torchvision/pesos -> fallback vetorial
+                errors.append(f"torch: {type(exc).__name__}: {exc}")
+        self.error = " | ".join(errors) if errors else "backend forçado indisponível"
+        self.backend = _FallbackEmbeddingBackend()
 
     @property
     def name(self) -> str:
@@ -134,8 +268,15 @@ class PlaceEmbedder:
 
     def status(self) -> dict:
         self._ensure()
-        return {"embedder": self.name, "dim": self.dim, "cnn": self.name == "mobilenet_v3_small",
-                "fallback_reason": self.error, "similarity": "cosine_embeddings_only"}
+        nm = self.name
+        runtime = "ort" if nm.endswith("_ort") else ("torch" if nm == "mobilenet_v3_small" else "fallback")
+        out = {"embedder": nm, "runtime": runtime, "dim": self.dim,
+               "cnn": nm in ("mobilenet_v3_small", "mobilenet_v3_small_ort"),
+               "fallback_reason": self.error, "similarity": "cosine_embeddings_only"}
+        if runtime == "ort":
+            out["onnx_threads"] = int(getattr(self.backend, "threads", 0))
+            out["onnx_model"] = os.path.basename(getattr(self.backend, "onnx_path", ""))
+        return out
 
 
 class PlaceGallery:
