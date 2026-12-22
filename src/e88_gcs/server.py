@@ -57,7 +57,7 @@ WEB_HTML = BASE_DIR / "web" / "e88_gcs_pro.html"
 DATA_DIR = Path(os.environ.get("E88_GCS_DATA_DIR", str(BASE_DIR / "data")))
 OTA_DIR = DATA_DIR / "ota"
 
-app = FastAPI(title="E88 GCS Pro Backend", version="0.9.27")
+app = FastAPI(title="E88 GCS Pro Backend", version="0.9.28")
 
 # Token opcional de LAN: se E88_GCS_TOKEN estiver definido, mutações exigem
 # header X-GCS-Token. Sem a variável, comportamento atual (LAN confiável).
@@ -539,6 +539,7 @@ async def _status_ticker() -> None:
                 _sse_publish("model", model)
             _maybe_persist_dynamic()
             _maybe_autoconfig_c3_bridge()
+            _apply_auto_transport()
         except Exception:
             pass
 
@@ -1617,7 +1618,7 @@ def api_e88_ligar() -> dict:
         if not (st.get("wifi") and st.get("state") == "connected"):
             c3_serial.send_packet({"type": "bridge_config", "ssid": saved["ssid"], "pass": saved.get("pass", ""),
                                    "host": saved.get("host", "192.168.1.1"), "port": int(saved.get("port", 7099)),
-                                   "video_port": int(saved.get("video_port", 8888))})
+                                   "video_port": int(saved.get("video_port", 8888)), "video": False})
             for _ in range(16):
                 time.sleep(0.5)
                 st = _c3_bridge_status or {}
@@ -1625,10 +1626,8 @@ def api_e88_ligar() -> dict:
                     break
         bridge_ok = bool((_c3_bridge_status or {}).get("wifi") and (_c3_bridge_status or {}).get("state") == "connected")
     # 3) link nativo: C3 bridge quando a ponte esta de pe; senao mantem UDP direto
-    cfg_now = e88_native.status()["config"]
-    transport = "c3" if bridge_ok else str(cfg_now.get("transport") or "udp")
-    if not bridge_ok:
-        transport = "udp"
+    # Prioridade: com C3 + S3 ausente e bridge conectado -> C3; sem C3 -> base direta UDP.
+    transport = "c3" if bridge_ok else "udp"
     e88_native.configure(enabled=True, transport=transport, allow_flight_commands=True, deadman=True)
     _persist_native_config()
     # 4) arma/FREE + sequencia calibrar giro -> destravar helice
@@ -2908,6 +2907,7 @@ class C3BridgeConfigRequest(BaseModel):
     host: str | None = None
     port: int | None = None
     video_port: int = Field(8888, ge=1, le=65535)
+    video: bool = False  # repasse de video pela USB e opcional (padrao OFF: prioriza comandos)
 
     model_config = {"populate_by_name": True}
 
@@ -2936,10 +2936,10 @@ def api_c3_bridge_config(req: C3BridgeConfigRequest) -> dict:
     cfg = e88_native.status()["config"]
     pkt = {"type": "bridge_config", "ssid": req.ssid, "pass": req.pass_ or "",
            "host": req.host or cfg.get("host"), "port": int(req.port or cfg.get("port") or 7099),
-           "video_port": int(req.video_port or 8888)}
+           "video_port": int(req.video_port or 8888), "video": bool(req.video)}
     sent = c3_serial.send_packet(pkt)
     try:
-        db.set_kv("c3_bridge_config", {k: pkt[k] for k in ("ssid", "pass", "host", "port", "video_port")})
+        db.set_kv("c3_bridge_config", {k: pkt[k] for k in ("ssid", "pass", "host", "port", "video_port", "video")})
     except Exception:
         pass
     return {"ok": bool(sent), "sent": bool(sent), "packet": pkt, "bridge": dict(_c3_bridge_status)}
@@ -2967,8 +2967,38 @@ def _maybe_autoconfig_c3_bridge() -> None:
     _last_bridge_autocfg = now
     pkt = {"type": "bridge_config", "ssid": saved["ssid"], "pass": saved.get("pass", ""),
            "host": saved.get("host", "192.168.1.1"), "port": int(saved.get("port", 7099)),
-           "video_port": int(saved.get("video_port", 8888))}
+           "video_port": int(saved.get("video_port", 8888)), "video": False}
     c3_serial.send_packet(pkt)
+
+
+def _auto_pick_transport() -> str:
+    """Prioridade automatica de conexao:
+    - sem C3 presente           -> base direta (UDP)
+    - com C3 e S3 desconectado  -> bridge C3 (se houver rede do drone salva)
+    - com C3 e S3 conectado     -> relay de telemetria do S3; comandos pela base (UDP)
+    """
+    if not c3_serial.connected:
+        return "udp"
+    st = _c3_bridge_status or {}
+    if st.get("mode") == "s3_relay" or (st.get("s3_ap") and st.get("mode") == "s3_relay"):
+        return "udp"
+    saved = db.get_kv("c3_bridge_config")
+    if isinstance(saved, dict) and saved.get("ssid"):
+        return "c3"
+    return "udp"
+
+
+def _apply_auto_transport() -> None:
+    try:
+        cfg = e88_native.status()["config"]
+        if not cfg.get("enabled"):
+            return
+        want = _auto_pick_transport()
+        if want != cfg.get("transport"):
+            e88_native.configure(transport=want)
+            _persist_native_config()
+    except Exception:
+        pass
 
 @app.post("/api/c3/serial/connect")
 def api_c3_serial_connect(req: C3SerialConnectRequest) -> dict:

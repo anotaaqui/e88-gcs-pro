@@ -24,8 +24,6 @@ enum BridgeMode { MODE_INIT = 0, MODE_S3_RELAY = 1, MODE_E88_BRIDGE = 2 };
 BridgeMode mode = MODE_INIT;
 
 WiFiUDP udp;
-WiFiUDP videoUdp;
-uint16_t bridgeVideoPort = 8888;
 Preferences prefs;
 String serialBuf;
 String bridgeSsid = "";
@@ -378,19 +376,11 @@ static void handleBridgeConfig(const String& line) {
       if (p > 0 && p < 65536) bridgePort = (uint16_t)p;
     }
   }
-  if (line.indexOf("\"video_port\"") >= 0) {
-    int i = line.indexOf("\"video_port\"");
-    int c = line.indexOf(':', i + 12);
-    if (c >= 0) {
-      int vp = line.substring(c + 1).toInt();
-      if (vp > 0 && vp < 65536) bridgeVideoPort = (uint16_t)vp;
-    }
-  }
+  // O C3 NAO repassa video: fica so com comandos e telemetria (sem sobrecarregar a USB).
   prefs.putString("ssid", bridgeSsid);
   prefs.putString("pass", bridgePass);
   prefs.putString("host", bridgeHost);
   prefs.putUShort("port", bridgePort);
-  prefs.putUShort("vport", bridgeVideoPort);
   mode = MODE_E88_BRIDGE;
   bridgeUpReported = false;
   startE88Wifi();
@@ -446,31 +436,6 @@ static void forwardBridgeUdp() {
   if (Serial.availableForWrite() > (int)out.length() + 2) { Serial.println(out); rxCount++; }
 }
 
-// ---------- video do drone pelo bridge (UDP video_port -> USB video_rx) ----------
-static void forwardBridgeVideo() {
-  int pktSize = videoUdp.parsePacket();
-  if (pktSize <= 0) return;
-  static uint8_t vbuf[8192];
-  int n = videoUdp.read(vbuf, sizeof(vbuf));
-  if (n <= 0) return;
-  static const char* HEXDIG = "0123456789abcdef";
-  String out;
-  out.reserve(n * 2 + 110);
-  out = "{\"type\":\"video_rx\",\"payload\":{\"len\":";
-  out += n;
-  out += ",\"from\":\"";
-  out += videoUdp.remoteIP().toString();
-  out += ":";
-  out += videoUdp.remotePort();
-  out += "\",\"hex\":\"";
-  for (int i = 0; i < n; i++) {
-    out += HEXDIG[(vbuf[i] >> 4) & 0xF];
-    out += HEXDIG[vbuf[i] & 0xF];
-  }
-  out += "\"}}";
-  if (Serial.availableForWrite() > (int)out.length() + 2) { Serial.println(out); rxCount++; }
-}
-
 // ---------- relay S3 ----------
 static void forwardUdpToUsbRaw() {
   int pktSize = udp.parsePacket();
@@ -515,11 +480,9 @@ void setup() {
   bridgePass = prefs.getString("pass", "");
   bridgeHost = prefs.getString("host", "192.168.1.1");
   bridgePort = prefs.getUShort("port", 7099);
-  bridgeVideoPort = prefs.getUShort("vport", 8888);
   WiFi.mode(WIFI_STA);
   WiFi.begin(S3_AP_SSID, S3_AP_PASS);   // tenta o AP do S3 primeiro
   udp.begin(S3_UDP_PORT);
-  videoUdp.begin(bridgeVideoPort);
   bootMs = millis();
 }
 
@@ -557,8 +520,12 @@ void loop() {
         emitStatus("connected");
         lastStatusMs = now;
       }
-      forwardBridgeUdp();
-      forwardBridgeVideo();
+      // Bridge = SOMENTE COMANDO. Nao repassa video nem telemetria do drone; apenas
+      // descarta respostas UDP para manter o socket limpo.
+      while (udp.parsePacket() > 0) {
+        uint8_t dtmp[64];
+        while (udp.available() > 0) { int r = udp.read(dtmp, sizeof(dtmp)); if (r <= 0) break; }
+      }
       // status periodico tambem quando conectado (base pode ter reconectado a USB depois)
       if (now - lastStatusMs > 5000) { lastStatusMs = now; emitStatus("connected"); }
     } else {

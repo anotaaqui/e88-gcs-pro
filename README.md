@@ -1,4 +1,10 @@
-# E88 GCS Pro v49 (0.9.27)
+# E88 GCS Pro v49 (0.9.28)
+
+## 0.9.28 — Conexão automática: sem C3 → base direta (UDP); com C3 e S3 ausente → bridge C3; C3 = só comandos
+
+- Prioridade automática de transporte (`_auto_pick_transport`/`_apply_auto_transport` no ticker e em `/api/e88/ligar`): **sem C3 presente → direto da base (UDP)**; **com C3 conectado e S3 desconectado → bridge C3** (se houver rede do drone salva); **com C3 em S3 relay (S3 presente) → comandos pela base (UDP) e telemetria pelo C3/S3**.
+- **Bridge C3 = somente comandos**: firmware não repassa vídeo nem telemetria do drone (descarta respostas UDP); o modo S3 continua relay de telemetria/mapa. `telemetry_test` continua função embarcada só de teste (nunca liga sozinha).
+- Nada foi removido da interface: funções continuam no **⚙ Avançado** recolhido; controle principal segue simples (⏻ LIGAR/PAREAR → ▲ SUBIR / LIGAR MOTOR), com as 3 linhas ✅/❌ e instruções.
 
 ## 0.9.27 — Controle simples (igual ao controle físico): LIGAR/PAREAR → SUBIR, Avançado recolhido
 

@@ -1,5 +1,11 @@
 # Changelog — E88 GCS Pro
 
+## 0.9.28 (2026-12-22)
+
+- Prioridade automatica de conexao: sem C3 -> UDP direto da base; C3 conectado + S3 ausente + rede salva -> bridge C3; C3 com S3 relay -> comandos UDP da base, telemetria via S3.
+- Bridge C3 somente comandos (sem video/telemetria do drone; descarta respostas UDP); S3 relay mantem telemetria/mapa.
+- UI simples mantida; Avancado recolhido guarda todas as funcoes.
+
 ## 0.9.27 (2026-12-22)
 
 - UX simples: controle principal so com 2 sticks, LIGAR/PAREAR (POST /api/e88/ligar faz tudo), DESTRAVAR HELICE, SUBIR/LIGAR MOTOR (throttle pulse), POUSAR, EMERGENCIA, Trim frente/tras; Avancado recolhido (layout v5) com config/bridge/extras/mapeamento.
