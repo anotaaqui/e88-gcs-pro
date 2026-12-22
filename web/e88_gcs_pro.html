@@ -995,6 +995,7 @@
       { id: 'flip', label: 'Flip' },
       { id: 'altitude_toggle', label: 'Altitude hold' },
       { id: 'stop_flight', label: 'Stop flight' },
+      { id: 'gear_cycle', label: 'Velocidade (Gear)' },
       { id: 'trim_pitch_fwd', label: 'Trim ▲ (frente)' },
       { id: 'trim_pitch_back', label: 'Trim ▼ (trás)' },
       { id: 'trim_roll_left', label: 'Trim roll ◀' },
@@ -1014,6 +1015,7 @@
       calibrate_gyro: { key: 'KeyG', gp: 'btn:8' }, headless_toggle: { key: 'KeyH', gp: 'btn:4' },
       camera_toggle: { key: 'KeyC', gp: 'btn:6' }, flip: { key: 'KeyF', gp: 'btn:5' },
       altitude_toggle: { key: 'KeyT', gp: 'btn:12' }, stop_flight: { key: 'KeyX', gp: 'btn:7' },
+      gear_cycle: { key: 'KeyV', gp: '' },
       trim_pitch_fwd: { key: 'PageUp', gp: '' }, trim_pitch_back: { key: 'PageDown', gp: '' },
       trim_roll_left: { key: 'Insert', gp: '' }, trim_roll_right: { key: 'Delete', gp: '' },
       trim_yaw_left: { key: 'Home', gp: '' }, trim_yaw_right: { key: 'End', gp: '' },
@@ -1212,6 +1214,11 @@
       const el = $('e88TrimOut');
       if (el) el.innerHTML = `<div class="k">Trim</div><div class="v">P:${f(t.pitch)} R:${f(t.roll)} Y:${f(t.yaw)} T:${f(t.throttle)}</div>`;
     }
+    function e88SyncGearButton() {
+      const g = Number(($('e88Gear') && $('e88Gear').value) || 3);
+      const b = $('e88QuickGear');
+      if (b) b.textContent = `⚡ VELOCIDADE ${g} (${g === 1 ? 40 : g === 2 ? 60 : 127})`;
+    }
     async function e88Action(action) {
       const nativeAction = (name) => postApi('/api/e88/native/action', { action: name });
       let r = null;
@@ -1225,8 +1232,26 @@
       }
       else if (action === 'takeoff') r = await postApi('/api/takeoff', { alt_m: 1.5 });
       else if (action === 'land') r = await postApi('/api/land', {});
-      else if (action === 'hover') r = await postApi('/api/hover', {});
+      else if (action === 'hover') {
+        // E88 Pro legacy9 nao tem flag de altitude hold: pairar = sticks no neutro
+        // (o barometro do drone segura a altitude). Perfis gl21 usam o comando nativo.
+        const caps = ((e88LinkInfo.profiles || {})[e88LinkInfo.profile] || {}).capabilities || e88LinkInfo.actions || [];
+        if (e88LinkInfo.enabled && !caps.includes('altitude_hold_on')) {
+          e88ReleasePointers(); e88KeysDown.clear();
+          r = await postApi('/api/rc', { roll: 0, pitch: 0, throttle: 0, yaw: 0 });
+        } else r = await postApi('/api/hover', {});
+      }
       else if (action === 'rtl') r = await postApi('/api/rtl', {});
+      else if (action === 'gear_cycle') {
+        const cur = Number(($('e88Gear') && $('e88Gear').value) || 3);
+        const nxt = cur >= 3 ? 1 : cur + 1;
+        r = await postApi('/api/e88/native/config', { gear: nxt });
+        if (r && r.ok) {
+          if ($('e88Gear')) $('e88Gear').value = String(nxt);
+          e88LinkInfo.gear = nxt;
+          e88SyncGearButton();
+        }
+      }
       else if (action === 'emergency_stop') r = await postApi('/api/emergency_stop', {});
       else if (action === 'calibrate_gyro') r = e88LinkInfo.enabled ? await nativeAction('calibrate_gyro') : await postApi('/api/calibration/gyro', {});
       else if (action === 'stop_flight') r = e88LinkInfo.enabled ? await nativeAction('stop_flight') : await postApi('/api/motor/stop_all', {});
@@ -1254,6 +1279,10 @@
       if (d.trim) e88RenderTrim(d.trim);
       const detail = ok ? (d.native && d.native.ok === false ? `nativo: ${d.native.error}` : (d.action || d.cmd || action)) : (d.reason || d.detail || d.error || `HTTP ${r ? r.status : '?'}`);
       e88SetSend(`${ok ? 'ok' : 'falha'}: ${action}${ok ? '' : ' ' + detail}`);
+      if (ok && action === 'gear_cycle' && $('e88Gear')) {
+        const g = $('e88Gear').value;
+        e88SetSend(`Velocidade: gear ${g} (${g === '1' ? 40 : g === '2' ? 60 : 127})`);
+      }
       if (typeof log === 'function') log(`E88 ${action}: ${ok ? 'ok' : 'falha ' + detail}`, ok ? 'INFO' : 'WARN');
     }
     function e88GpValue(spec, gp) {
@@ -1369,6 +1398,7 @@
         if ($('e88Host') && c.host && document.activeElement !== $('e88Host')) $('e88Host').value = c.host;
         if ($('e88Port') && c.port && document.activeElement !== $('e88Port')) $('e88Port').value = c.port;
         if ($('e88Gear') && c.gear) $('e88Gear').value = String(c.gear);
+        e88SyncGearButton();
         if ($('e88AllowFlight')) $('e88AllowFlight').checked = !!c.allow_flight_commands;
         if ($('e88Deadman')) $('e88Deadman').checked = c.deadman !== false;
         const spec = (s.profiles || {})[($('e88Profile') && $('e88Profile').value) || c.profile] || {};
@@ -1498,6 +1528,14 @@
       bindQuick('e88QuickCamera', 'camera_toggle'); bindQuick('e88QuickHeadless', 'headless_toggle');
       bindQuick('e88QuickAlt', 'altitude_toggle'); bindQuick('e88QuickFlip', 'flip');
       bindQuick('e88QuickStop', 'stop_flight');
+      // Botoes do controle simulado (mesmas funcoes do controle real / firmware E88).
+      bindQuick('e88MainFlip', 'flip'); bindQuick('e88MainHeadless', 'headless_toggle');
+      bindQuick('e88MainCal', 'calibrate_gyro'); bindQuick('e88MainCamera', 'camera_toggle');
+      bindQuick('e88MainRtl', 'rtl'); bindQuick('e88MainStop', 'stop_flight');
+      bindQuick('e88MainHover', 'hover'); bindQuick('e88QuickGear', 'gear_cycle');
+      bindQuick('e88MainYawL', 'trim_yaw_left'); bindQuick('e88MainYawR', 'trim_yaw_right');
+      bindQuick('e88MainTrimReset', 'trim_reset');
+      bindQuick('e88MainRollL', 'trim_roll_left'); bindQuick('e88MainRollR', 'trim_roll_right');
       bindQuick('e88TrimPitchFwd', 'trim_pitch_fwd'); bindQuick('e88TrimPitchBack', 'trim_pitch_back');
       bindQuick('e88TrimRollL', 'trim_roll_left'); bindQuick('e88TrimRollR', 'trim_roll_right');
       bindQuick('e88TrimYawL', 'trim_yaw_left'); bindQuick('e88TrimYawR', 'trim_yaw_right');
@@ -4089,7 +4127,26 @@
             <div class="e88-stick-wrap">
               <div class="e88-stick e88-stick-big" id="e88StickR"><div class="e88-knob e88-knob-big" id="e88KnobR"></div></div>
               <div class="e88-stick-cap">▲ PITCH · ROLL ▼</div>
+              <div class="e88-mini-row" style="grid-template-columns:1fr 1fr;margin-top:4px">
+                <button id="e88MainRollL" title="Trim roll esquerda (roll -)">Trim ◀</button>
+                <button id="e88MainRollR" title="Trim roll direita (roll +)">Trim ▶</button>
+              </div>
             </div>
+          </div>
+          <div class="e88-mini-row" style="grid-template-columns:repeat(4,1fr);margin-top:6px" title="Funções do controle real (firmware E88)">
+            <button id="e88MainFlip" title="Flip 360° (flag 0x08)">🔄 FLIP</button>
+            <button id="e88MainHeadless" title="Modo headless (flag 0x10)">🧭 HEADLESS</button>
+            <button id="e88MainCal" title="Calibrar giroscópio (flag 0x80)">🎯 CALIBRAR</button>
+            <button id="e88MainCamera" title="Trocar câmera (06 01/06 02)">📷 CÂMERA</button>
+            <button id="e88MainRtl" title="Retorno automático (flag 0x20)">🏠 RETORNO</button>
+            <button id="e88MainStop" title="Stop flight (08 01)">⏹ PARAR VOO</button>
+            <button id="e88MainHover" title="Pairar: solta os sticks/neutro (mantém altitude no E88)">✋ PAIRAR</button>
+            <button id="e88QuickGear" title="Velocidade / gear do E88 (1=40, 2=60, 3=127)">⚡ VELOCIDADE 3 (127)</button>
+          </div>
+          <div class="e88-mini-row" style="grid-template-columns:repeat(3,1fr);margin-top:4px" title="Trim yaw e reset">
+            <button id="e88MainYawL" title="Trim yaw esquerda (yaw -)">YAW ↺</button>
+            <button id="e88MainYawR" title="Trim yaw direita (yaw +)">YAW ↻</button>
+            <button id="e88MainTrimReset" title="Zerar todos os trims">TRIM RESET</button>
           </div>
         </div>
         <div class="kv"><div class="k">Status</div><div id="e88SendStatus" class="v">aperte LIGAR / PAREAR</div></div>
