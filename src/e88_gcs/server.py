@@ -1613,10 +1613,16 @@ def api_e88_ligar() -> dict:
         except Exception:
             pass
     time.sleep(0.4)
-    # 2) ponte C3: manda a rede salva e espera conectar (se o C3 estiver presente)
+    # C3 com Write timeout na USB nao recebe comandos (TX do firmware travado):
+    # nao adianta mandar pela ponte; cai para o UDP direto da base.
+    ser_st = c3_serial.status()
+    c3_serial_ok = bool(ser_st.get("connected")) and ("timeout" not in str(ser_st.get("last_error") or "").lower())
+    if c3_serial.connected and not c3_serial_ok:
+        c3_serial.disconnect()
+    # 2) ponte C3: manda a rede salva e espera conectar (se o C3 estiver presente e saudavel)
     saved = db.get_kv("c3_bridge_config")
     bridge_ok = False
-    if c3_serial.connected and isinstance(saved, dict) and saved.get("ssid"):
+    if c3_serial_ok and isinstance(saved, dict) and saved.get("ssid"):
         st = _c3_bridge_status or {}
         if not (st.get("wifi") and st.get("state") == "connected"):
             c3_serial.send_packet({"type": "bridge_config", "ssid": saved["ssid"], "pass": saved.get("pass", ""),
@@ -2998,6 +3004,9 @@ def _auto_pick_transport() -> str:
     - com C3 e S3 conectado     -> relay de telemetria do S3; comandos pela base (UDP)
     """
     if not c3_serial.connected:
+        return "udp"
+    # USB com Write timeout = C3 nao le comandos; usa UDP direto da base.
+    if "timeout" in str((c3_serial.status() or {}).get("last_error") or "").lower():
         return "udp"
     st = _c3_bridge_status or {}
     if st.get("mode") == "s3_relay" or (st.get("s3_ap") and st.get("mode") == "s3_relay"):
