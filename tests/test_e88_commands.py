@@ -201,7 +201,7 @@ def test_trim_endpoint_and_native_neutral_offset():
     time.sleep(0.12)
     link.shutdown()
     frames = [f for f in sent if len(f) == 9 and f[0] == 0x03 and f[1] == 0x66]
-    assert frames and any(f[3] > 0x80 for f in frames)  # neutro (pitch) deslocado para frente
+    assert frames and any(f[3] < 0x80 for f in frames)  # neutro (pitch) deslocado para frente (byte invertido no E88)
     link.set_trim(reset=True)
     assert link.set_trim()["pitch"] == 0.0
     with TestClient(app) as client:

@@ -1217,7 +1217,12 @@
       let r = null;
       if (action === 'start_pair') r = await e88LigarDrone();
       else if (action === 'unlock_props') r = await postApi('/api/unlock', {});
-      else if (action === 'subir_motor') r = await postApi('/api/rc/pulse', { axis: 'throttle', direction: 'up', value: 0.45, duration_ms: 1300 });
+      else if (action === 'subir_motor') {
+        // Takeoff do E88 (flag 0x01): sobe e entra em voo pairado com trava de altitude.
+        // Sem link nativo, cai no pulso de throttle de sempre.
+        if (e88LinkInfo.enabled) r = await postApi('/api/takeoff', { alt_m: 1.5 });
+        if (!(r && r.ok)) r = await postApi('/api/rc/pulse', { axis: 'throttle', direction: 'up', value: 0.45, duration_ms: 1300 });
+      }
       else if (action === 'takeoff') r = await postApi('/api/takeoff', { alt_m: 1.5 });
       else if (action === 'land') r = await postApi('/api/land', {});
       else if (action === 'hover') r = await postApi('/api/hover', {});
@@ -4077,7 +4082,7 @@
             <div class="e88-center-col">
               <button id="btnStartDrone" class="e88-btn-power" title="Liga e pareia o drone: conecta C3 + bridge + link + calibra giro (0x80) + destrava hélice (0x40)">⏻ LIGAR / PAREAR</button>
               <button id="e88QuickUnlock" class="e88-btn-unlock" title="Destravar hélices (unlock 0x40, 800 ms) sem decolar">🔓 DESTRAVAR HÉLICE</button>
-              <button id="e88QuickTakeoff" class="e88-btn-takeoff" title="Empurra o throttle para cima e liga os motores">▲ SUBIR / LIGAR MOTOR</button>
+              <button id="e88QuickTakeoff" class="e88-btn-takeoff" title="Decolagem automática do E88 (takeoff 0x01): sobe e trava altitude (hover). Sem link nativo, dá pulso de throttle">▲ SUBIR / LIGAR MOTOR</button>
               <button id="e88QuickLand" class="e88-btn-land" title="Pousar">▼ POUSAR</button>
               <button id="e88QuickEmerg" class="e88-btn-emerg" title="Emergência: corta motores">■ EMERGÊNCIA</button>
             </div>

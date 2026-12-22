@@ -513,9 +513,11 @@ class E88NativeLink:
         ax = self._axes if live else {"roll": 0.0, "pitch": 0.0, "throttle": 0.0, "yaw": 0.0}
         tr = self._trim
         ax = {k: max(-1.0, min(1.0, float(ax[k]) + float(tr.get(k, 0.0)))) for k in ax}
-        # E88: roll positivo no stick = direita; o drone responde invertido, entao -roll.
+        # E88 Pro: nos eixos horizontais o byte cresce para a ESQUERDA/TRAS (o drone
+        # responde invertido ao stick): stick direita/frente = byte < 0x80, entao -roll/-pitch.
+        # O trim usa o mesmo sinal do stick (trim frente soma pitch + -> byte < 0x80 = frente).
         axes = Axes(roll=_axis_to_byte(-ax["roll"], defl),
-                    pitch=_axis_to_byte(ax["pitch"], defl),
+                    pitch=_axis_to_byte(-ax["pitch"], defl),
                     throttle=_axis_to_byte(ax["throttle"], 127, throttle=True),
                     yaw=_axis_to_byte(ax["yaw"], defl))
         action_active = self._pending is not None and now <= self._pending_until
