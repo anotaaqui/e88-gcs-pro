@@ -462,15 +462,14 @@ class VehicleController:
         return {"mode": self.state.mode.value}
 
     def set_rc(self, rc: RcSetpoint) -> dict:
-        # Manual aceito armado em IDLE/FREE/HOVER (o painel manda IDLE em "Livre" e o
-        # default do estado e IDLE; exigir FREE rejeitava o RC antes de decolar).
-        # RC aceito em IDLE/FREE/HOVER mesmo desarmado: igual ao controle fisico, os
-        # sticks sao sempre enviados; quem trava/libera motor e o unlock no drone.
-        if self.state.mode not in (FlightMode.FREE, FlightMode.IDLE, FlightMode.HOVER):
-            self.state.last_rc = RcSetpoint()
-            return {"accepted": False, "reason": "rc_only_in_manual_modes"}
+        # IGUAL AO CONTROLE FISICO: stick e SEMPRE aceito/enviado, em qualquer modo/arm.
+        # Se o operador mexer o stick estando em LAND/RTL/ROUTE, entra em voo manual (FREE).
+        manual_input = max(abs(rc.throttle), abs(rc.yaw), abs(rc.pitch), abs(rc.roll)) > 0.05
+        if manual_input and self.state.mode in (FlightMode.LAND, FlightMode.RTL, FlightMode.ROUTE):
+            self.mission.stop()
+            self.state.mode = FlightMode.FREE
         self.state.last_rc = rc
-        return {"accepted": True, "rc": rc.model_dump()}
+        return {"accepted": True, "rc": rc.model_dump(), "mode": self.state.mode.value}
 
     def test_motor(self, req: MotorTestRequest) -> dict:
         if self.state.armed:

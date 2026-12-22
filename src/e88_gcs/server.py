@@ -2723,6 +2723,10 @@ async def ws_telemetry(ws: WebSocket) -> None:
                     res = controller.set_rc(rc_req)
                     if res.get("accepted"):
                         udp_receiver.send_to_drone({"cmd": "rc", **rc_req.model_dump()})
+                        if e88_native.status()["config"].get("enabled"):
+                            e88_native.set_rc(rc_req.roll, rc_req.pitch, rc_req.throttle, rc_req.yaw)
+                    elif e88_native.status()["config"].get("enabled"):
+                        e88_native.set_rc(0.0, 0.0, 0.0, 0.0)
                 except Exception:
                     continue
                 continue

@@ -1279,8 +1279,12 @@
     function e88Poll() {
       const active = e88PanelOpen();
       window.__e88RemoteActive = active;
-      const gp = e88ActiveGp();
+      // O gamepad fisico (PS2/USB) pertence ao loop PS2 (pollPs2Gamepad). Aqui so usamos
+      // o gamepad durante a gravacao de vinculo ("Gamepad" na lista do Avancado).
+      const gpRaw = e88ActiveGp();
+      let gp = null;
       if (e88Record && e88Record.type === 'gp') {
+        gp = gpRaw;
         if (gp) {
           let captured = null;
           for (let i = 0; i < gp.buttons.length; i++) {
@@ -1322,7 +1326,14 @@
       const clamp = v => Math.max(-1, Math.min(1, Math.round(v * 100) / 100));
       const dz = v => Math.abs(v) < 0.06 ? 0 : clamp(v);
       throttle = dz(throttle); yaw = dz(yaw); pitch = dz(pitch); roll = dz(roll);
+      // Com o gamepad PS2 ativo, o loop PS2 (pollPs2Gamepad) e quem envia o RC e
+      // move o controle E88 na tela; evita sobrescrever com zeros a cada tick.
+      if (window.__e88GpActive) return;
       e88MaybeSendRc({ roll, pitch, throttle, yaw }, true);
+      // Mostra o gamepad/teclado movendo os analógicos na tela (antes só o mouse movia).
+      const kL = $('e88KnobL'), kR = $('e88KnobR');
+      if (kL && !e88Pointer.L.drag) kL.style.transform = `translate(${(yaw * 100).toFixed(0)}%, ${(-throttle * 100).toFixed(0)}%)`;
+      if (kR && !e88Pointer.R.drag) kR.style.transform = `translate(${(roll * 100).toFixed(0)}%, ${(-pitch * 100).toFixed(0)}%)`;
       const out = $('e88StickOut');
       if (out) out.innerHTML = `<div class="k">Stick</div><div class="v">T:${throttle.toFixed(2)} Y:${yaw.toFixed(2)} P:${pitch.toFixed(2)} R:${roll.toFixed(2)}</div>`;
     }
@@ -3487,8 +3498,7 @@
     }
 
     function pollPs2Gamepad() {
-      // Quando a aba Controle E88 está ativa, o gamepad pertence ao controle E88 (sem conflito).
-      if (window.__e88RemoteActive) return;
+      // O gamepad (PS2 / USB) e SEMPRE tratado pelo mapeamento PS2 (quirks/botoes/axes).
       const pads = navigator.getGamepads ? navigator.getGamepads() : [];
       const gp = pads ? Array.from(pads).find(Boolean) : null;
       const stateEl = $('ps2State');
@@ -3567,23 +3577,38 @@
       if (isCtrlActive(actionToControl.yaw_left)) yaw = -0.85;
       if (isCtrlActive(actionToControl.alt_up)) throttle = 0.85;
       if (isCtrlActive(actionToControl.alt_down)) throttle = -0.85;
+      // Controle E88 pelo gamepad PS2 (modo 2): esquerdo = throttle/yaw; direito = pitch/roll.
+      {
+        const eLX = ax(0), eLY = ax(1), eRX = ax(2), eRY = ax(3);
+        if (eLX !== 0 || eLY !== 0) { yaw = eLX; throttle = -eLY; }
+        if (eRX !== 0 || eRY !== 0) { roll = eRX; pitch = -eRY; }
+      }
       if ($('ps2AxesOut')) $('ps2AxesOut').textContent = `R:${roll.toFixed(2)} P:${pitch.toFixed(2)} Y:${yaw.toFixed(2)} T:${throttle.toFixed(2)}`;
       if ($('ps2RawOut')) {
         const pressedIdx = normGp.buttons.map((p, i) => p ? i : null).filter(v => v !== null).join(',') || '—';
         $('ps2RawOut').textContent = `${normGp.fixTag || ''}axes:[${normGp.axes.map(v => Number(v).toFixed(2)).join(' ')}] btns:${pressedIdx}`;
       }
       if ($('rcLabel')) $('rcLabel').innerHTML = `<div class="k">RC Ativo</div><div class="v">T:${throttle.toFixed(2)} Y:${yaw.toFixed(2)} P:${pitch.toFixed(2)} R:${roll.toFixed(2)}</div>`;
+      // Espelha o gamepad PS2 no Controle E88 simulado (analógicos + leitura + status).
+      const e88GpActive = Math.abs(roll) + Math.abs(pitch) + Math.abs(yaw) + Math.abs(throttle) > 0.02;
+      window.__e88GpActive = e88GpActive;
+      if (e88GpActive) {
+        const kL = $('e88KnobL'), kR = $('e88KnobR');
+        if (kL && !e88Pointer.L.drag) kL.style.transform = `translate(${(yaw * 100).toFixed(0)}%, ${(-throttle * 100).toFixed(0)}%)`;
+        if (kR && !e88Pointer.R.drag) kR.style.transform = `translate(${(roll * 100).toFixed(0)}%, ${(-pitch * 100).toFixed(0)}%)`;
+        const out = $('e88StickOut');
+        if (out) out.innerHTML = `<div class="k">Stick</div><div class="v">T:${throttle.toFixed(2)} Y:${yaw.toFixed(2)} P:${pitch.toFixed(2)} R:${roll.toFixed(2)}</div>`;
+        if (typeof e88SetSend === 'function') e88SetSend(`gamepad: T:${throttle.toFixed(2)} Y:${yaw.toFixed(2)} P:${pitch.toFixed(2)} R:${roll.toFixed(2)}`);
+      }
 
       const now = Date.now();
       if (now - lastRcSendMs >= 80) {
         lastRcSendMs = now;
-        if (state.flightMode === 'IDLE') {
-          if (state.ws && state.ws.readyState === WebSocket.OPEN) {
-            state.ws.send(JSON.stringify({ type: 'rc', roll, pitch, yaw, throttle }));
-          } else {
-            // WS caído (ex.: acesso remoto): RC continua via HTTP em vez de morrer.
-            postApi('/api/rc', { roll, pitch, yaw, throttle }).catch(() => {});
-          }
+        // Envia sempre (qualquer modo): o backend aceita RC sempre, como controle fisico.
+        if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+          state.ws.send(JSON.stringify({ type: 'rc', roll, pitch, yaw, throttle }));
+        } else {
+          postApi('/api/rc', { roll, pitch, yaw, throttle }).catch(() => {});
         }
       }
       if ($('ps2ModalPadInfo')) $('ps2ModalPadInfo').textContent = `${gp.id} · ${gp.axes.length} eixos · ${gp.buttons.length} botões`;
