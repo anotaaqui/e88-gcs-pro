@@ -201,7 +201,7 @@ def test_trim_endpoint_and_native_neutral_offset():
     time.sleep(0.12)
     link.shutdown()
     frames = [f for f in sent if len(f) == 9 and f[0] == 0x03 and f[1] == 0x66]
-    assert frames and any(f[3] < 0x80 for f in frames)  # neutro (pitch) deslocado para frente (byte invertido no E88)
+    assert frames and any(f[3] > 0x80 for f in frames)  # neutro (pitch) deslocado para frente (stick frente = pitch + = byte > 0x80)
     link.set_trim(reset=True)
     assert link.set_trim()["pitch"] == 0.0
     with TestClient(app) as client:
@@ -211,6 +211,24 @@ def test_trim_endpoint_and_native_neutral_offset():
         assert g["trim"]["pitch"] == 0.02
         z = client.post("/api/trim", json={"reset": True}).json()
         assert z["trim"]["pitch"] == 0.0 and z["native_trim"]["pitch"] == 0.0
+
+
+def test_axis_direction_legacy9_sem_inversao():
+    link = E88NativeLink()
+    sent = []
+    link.set_tx_callback(lambda payload, port: sent.append(bytes(payload)) or True)
+    link.configure(enabled=True, profile="e88pro_7099_legacy9", host="192.168.1.1", port=7099,
+                   allow_flight_commands=True, transport="c3", rate_hz=25, gear=3)
+    link.set_rc(0.5, 0.5, 0.5, 0.5)  # direita, frente, cima, direita
+    time.sleep(0.12)
+    link.shutdown()
+    frames = [f for f in sent if len(f) == 9 and f[0] == 0x03 and f[1] == 0x66]
+    assert frames
+    f = frames[-1]
+    assert f[2] > 0x80  # roll direita
+    assert f[3] > 0x80  # pitch frente (avancar)
+    assert f[4] > 0x80  # throttle cima
+    assert f[5] > 0x80  # yaw direita
 
 
 def test_unlock_endpoint_arms_and_sends_unlock_flag():

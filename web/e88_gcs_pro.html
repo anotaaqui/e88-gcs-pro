@@ -501,7 +501,7 @@
             <label>Eixo Pitch <select id="ps2AxisPitch"><option value="0">0</option><option value="1" selected>1</option><option value="2">2</option><option value="3">3</option></select></label>
             <label>Eixo Yaw <select id="ps2AxisYaw"><option value="0">0</option><option value="1">1</option><option value="2" selected>2</option><option value="3">3</option></select></label>
             <label>Eixo Thr <select id="ps2AxisThr"><option value="0">0</option><option value="1">1</option><option value="2">2</option><option value="3" selected>3</option></select></label>
-            <label>Deadzone <input id="ps2Deadzone" type="number" step="0.02" min="0" max="0.5" value="0.12" /></label>
+            <label>Deadzone <input id="ps2Deadzone" type="number" step="0.02" min="0" max="0.5" value="0.20" /></label>
             <label>Btn Giro <input id="ps2BtnScan" type="number" min="0" max="20" value="3" /></label>
             <label>Eixos PS2
               <select id="ps2HwQuirk">
@@ -2903,7 +2903,7 @@
         if (cfg.pitch !== undefined && $('ps2AxisPitch')) $('ps2AxisPitch').value = String(cfg.pitch);
         if (cfg.yaw !== undefined && $('ps2AxisYaw')) $('ps2AxisYaw').value = String(cfg.yaw);
         if (cfg.thr !== undefined && $('ps2AxisThr')) $('ps2AxisThr').value = String(cfg.thr);
-        if (cfg.dz !== undefined && $('ps2Deadzone')) $('ps2Deadzone').value = String(cfg.dz);
+        if (cfg.dz !== undefined && $('ps2Deadzone')) $('ps2Deadzone').value = String(Math.max(0.20, Number(cfg.dz) || 0.20));
         if (cfg.scanBtn !== undefined && $('ps2BtnScan')) $('ps2BtnScan').value = String(cfg.scanBtn);
       } catch {}
     }
@@ -2915,7 +2915,7 @@
           pitch: parseInt($('ps2AxisPitch')?.value || '1', 10),
           yaw: parseInt($('ps2AxisYaw')?.value || '2', 10),
           thr: parseInt($('ps2AxisThr')?.value || '3', 10),
-          dz: parseFloat($('ps2Deadzone')?.value || '0.12'),
+          dz: parseFloat($('ps2Deadzone')?.value || '0.20'),
           scanBtn: parseInt($('ps2BtnScan')?.value || '3', 10),
         };
         localStorage.setItem(ps2MapKey, JSON.stringify(cfg));
@@ -3331,7 +3331,7 @@
           yaw: parseInt($('ps2AxisYaw')?.value || '2', 10),
           throttle: parseInt($('ps2AxisThr')?.value || '3', 10),
         },
-        deadzone: parseFloat($('ps2Deadzone')?.value || '0.12'),
+        deadzone: parseFloat($('ps2Deadzone')?.value || '0.20'),
         buttons: ps2Bindings,
         actions: { ...actionToControl },
         stick_packages: { ...stickPackages },
@@ -3561,7 +3561,7 @@
         log(`Gamepad detectado: ${gp.id.slice(0, 40)} — painel PS2 aberto, virtual ao vivo.`);
       }
       const normGp = normalizePs2Input(gp);
-      const dz = Math.max(0, Math.min(0.5, parseFloat($('ps2Deadzone')?.value || '0.12') || 0.12));
+      const dz = Math.max(0, Math.min(0.5, parseFloat($('ps2Deadzone')?.value || '0.20') || 0.20));
       const ax = idx => {
         const v = normGp.axes[idx] || 0;
         return Math.abs(v) < dz ? 0 : Number(v.toFixed(2));
@@ -3581,36 +3581,12 @@
         if (kind === 'axis_neg') return (normGp.axes[idx] || 0) < -0.45;
         return false;
       };
-      // Precedência única físico->virtual: 1) pacote do analógico (pelos eixos dos selects),
-      // 2) binding eixo-a-eixo (rc_*), 3) botão digital de movimento. Nada sobrescreve fora de ordem.
-      const vaNow = virtStickAxes();
-      let roll = 0, pitch = 0, yaw = 0, throttle = 0;
-      const applyPkgToRc = (pkgKey, axX, axY) => {
-        if (pkgKey === 'pyr_pack' || pkgKey === 'roll_pitch_pack') {
-          roll = axX;
-          pitch = -axY;
-        } else if (pkgKey === 'dir_pack') {
-          if (Math.abs(axY) > 0.25) pitch = -axY;
-          if (Math.abs(axX) > 0.25) roll = axX;
-        } else if (pkgKey === 'yaw_thr_pack') {
-          yaw = axX;
-          throttle = -axY;
-        }
-      };
-      applyPkgToRc(stickPackages.left, ax(vaNow.lx), ax(vaNow.ly));
-      applyPkgToRc(stickPackages.right, ax(vaNow.rx), ax(vaNow.ry));
-      // Binding eixo-a-eixo explícito (índice diferente do select padrão) sobrescreve o pacote;
-      // com o padrão, quem manda é o pacote do analógico — sem dupla sobrescrita silenciosa.
-      const boundOverride = (actId, dfltIdx, invert) => {
-        const ctrl = actionToControl[actId];
-        if (!ctrl || !String(ctrl).startsWith('axis')) return null;
-        const idx = Number(String(ctrl).split(':')[1]);
-        return (idx === dfltIdx) ? null : readBoundAxis(actId, dfltIdx, invert);
-      };
-      { const v = boundOverride('rc_roll', vaNow.lx, false); if (v !== null) roll = v; }
-      { const v = boundOverride('rc_pitch', vaNow.ly, true); if (v !== null) pitch = v; }
-      { const v = boundOverride('rc_yaw', vaNow.rx, false); if (v !== null) yaw = v; }
-      { const v = boundOverride('rc_throttle', vaNow.ry, true); if (v !== null) throttle = v; }
+      // MAPEAMENTO PADRAO E88 (Mode 2), igual ao controle real — sem pacotes/inversoes:
+      //   stick esquerdo: cima/baixo = throttle (subir/descer); esq/dir = yaw (girar)
+      //   stick direito:  cima/baixo = pitch (avancar/recuar); esq/dir = roll (lado)
+      // Gamepad padrao: eixo X = -1 esq / +1 dir; eixo Y = -1 cima / +1 baixo.
+      let roll = ax(2), pitch = -ax(3), yaw = ax(0), throttle = -ax(1);
+      // Botoes digitais (D-pad / botoes mapeados) continuam como atalhos.
       if (isCtrlActive(actionToControl.move_fwd)) pitch = 0.85;
       if (isCtrlActive(actionToControl.move_back)) pitch = -0.85;
       if (isCtrlActive(actionToControl.move_right)) roll = 0.85;
@@ -3619,12 +3595,6 @@
       if (isCtrlActive(actionToControl.yaw_left)) yaw = -0.85;
       if (isCtrlActive(actionToControl.alt_up)) throttle = 0.85;
       if (isCtrlActive(actionToControl.alt_down)) throttle = -0.85;
-      // Controle E88 pelo gamepad PS2 (modo 2): esquerdo = throttle/yaw; direito = pitch/roll.
-      {
-        const eLX = ax(0), eLY = ax(1), eRX = ax(2), eRY = ax(3);
-        if (eLX !== 0 || eLY !== 0) { yaw = eLX; throttle = -eLY; }
-        if (eRX !== 0 || eRY !== 0) { roll = eRX; pitch = -eRY; }
-      }
       if ($('ps2AxesOut')) $('ps2AxesOut').textContent = `R:${roll.toFixed(2)} P:${pitch.toFixed(2)} Y:${yaw.toFixed(2)} T:${throttle.toFixed(2)}`;
       if ($('ps2RawOut')) {
         const pressedIdx = normGp.buttons.map((p, i) => p ? i : null).filter(v => v !== null).join(',') || '—';
