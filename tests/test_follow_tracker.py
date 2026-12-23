@@ -62,6 +62,19 @@ def test_lock_por_ponto_sem_deteccao():
     assert st["bbox"][0] <= 160 <= st["bbox"][2] and st["bbox"][1] <= 120 <= st["bbox"][3]
 
 
+def test_lock_prefere_caixa_menor_contendo_o_clique():
+    """Clique numa classe detectada dentro de uma caixa grande de cenario trava o objeto
+    especifico (menor caixa que contem o ponto), nao o cenario inteiro."""
+    tr = FollowTracker()
+    dets = [
+        {"class_name": "cenario", "confidence": 0.9, "bbox": [0, 0, 300, 200]},
+        {"class_name": "carro", "confidence": 0.8, "bbox": [60, 90, 120, 130]},
+    ]
+    st = tr.lock(_frame_with_rect(60, 90, w=60, h=40), (90, 110), dets)
+    assert st["class_name"] == "carro"
+    assert st["bbox"] == [60.0, 90.0, 120.0, 130.0]
+
+
 def test_release_volta_idle():
     tr = FollowTracker()
     tr.lock(_frame_with_rect(50, 80), (90, 110), [])

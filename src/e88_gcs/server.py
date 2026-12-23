@@ -148,6 +148,13 @@ _follow_last_cmd_s: float = 0.0
 _follow_snap_req: dict | None = None
 _follow_snap_busy: bool = False
 _follow_snap_state: str = "off"
+# YOLOE sempre ativo: ultima deteccao ao vivo (caixas clicaveis no frontend) + pacing adaptativo.
+_yolo_live_dets: list[dict] = []
+_yolo_live_ts: float = 0.0
+_yolo_live_frame_ts: float = 0.0
+_yolo_live_ms: float = 0.0
+_yolo_live_size: list[int] | None = None
+_yolo_live_next_ts: float = 0.0
 _last_depth_frame_ts: float = 0.0
 topology = TopologyBridgeManager()
 
@@ -796,25 +803,50 @@ def _decode_latest_frame():
 
 
 def _follow_pick_det_for_point(dets, px: float, py: float):
-    """Escolhe a detecção que contém o ponto do clique (mesma regra do lock YOLOE)."""
+    """Escolhe a detecção que contém o ponto do clique: prefere a caixa MENOR (objeto
+    específico dentro de uma caixa grande de cenário), depois a mais central/confiante."""
     best = None
     for d in (dets or []):
         b = d.get("bbox") or []
         if len(b) != 4:
             continue
         if b[0] - 2 <= px <= b[2] + 2 and b[1] - 2 <= py <= b[3] + 2:
+            area = max(1.0, (float(b[2]) - float(b[0])) * (float(b[3]) - float(b[1])))
             dist = math.hypot((b[0] + b[2]) / 2 - px, (b[1] + b[3]) / 2 - py)
-            if best is None or dist < best[0]:
-                best = (dist, d)
+            conf = float(d.get("confidence") or 0.0)
+            key = (round(area, 1), dist, -conf)
+            if best is None or key < best[0]:
+                best = (key, d)
+    return best[1] if best is not None else None
+
+
+def _follow_pick_det_for_class(dets, px: float, py: float, class_name: str | None, max_dist: float | None = None):
+    """Detecção da mesma classe mais próxima do ponto (para refinar trava por classe)."""
+    if not class_name:
+        return None
+    best = None
+    for d in (dets or []):
+        if str(d.get("class_name")) != str(class_name):
+            continue
+        b = d.get("bbox") or []
+        if len(b) != 4:
+            continue
+        dist = math.hypot((b[0] + b[2]) / 2 - px, (b[1] + b[3]) / 2 - py)
+        if max_dist is not None and dist > max_dist:
+            continue
+        if best is None or dist < best[0]:
+            best = (dist, d)
     return best[1] if best is not None else None
 
 
 async def _follow_yolo_worker() -> None:
-    """YOLOE do follow fora do loop do ticker (o LK/Kalman não pode esperar o modelo).
-    1) Snap do lock: detecta no frame exato do lock e aplica classe/tamanho/centro quando pronto.
-    2) Re-detecção periódica: só o resíduo detecção-centro de referência (o modelo é lento e o
-       alvo anda enquanto ele roda); o ticker segue em paralelo e o tracker não engasga."""
+    """YOLOE sempre ativo (quando habilitado e ha camera) fora do loop do ticker:
+    1) snap do lock no frame exato do clique;
+    2) detecções ao vivo publicadas para o frontend (caixas clicáveis);
+    3) re-detecção/recovery do alvo no follow, adaptando o intervalo ao tempo de inferência
+       (não engasga o LK/Kalman; recupera por classe quando o tracker perde)."""
     global _follow_last_yolo_s, _follow_snap_req, _follow_snap_busy, _follow_snap_state
+    global _yolo_live_dets, _yolo_live_ts, _yolo_live_frame_ts, _yolo_live_ms, _yolo_live_size, _yolo_live_next_ts
     # pré-carrega o modelo no startup (1º detect leva ~8 s; depois fica ~0,7 s): o primeiro
     # clique do operador já pega o YOLOE aquecido.
     try:
@@ -825,18 +857,29 @@ async def _follow_yolo_worker() -> None:
     while True:
         await asyncio.sleep(0.1)
         try:
+            if not yoloe_finder.config.get("enabled"):
+                continue
             req = _follow_snap_req
             if req is not None:
                 _follow_snap_req = None
                 _follow_snap_busy = True
+                t0 = time.monotonic()
                 try:
                     dets = await asyncio.to_thread(yoloe_finder.detect, req["frame"])
                 except Exception:
                     dets = []
                 finally:
                     _follow_snap_busy = False
+                _yolo_live_ms = (time.monotonic() - t0) * 1000.0
                 if follow_tracker.generation == req["gen"]:
                     det = _follow_pick_det_for_point(dets, req["x"], req["y"])
+                    if det is None and req.get("class_name"):
+                        stc = follow_tracker.status_dict()
+                        c = stc.get("center") or [req["x"], req["y"]]
+                        fr = stc.get("frame_size") or [1280, 720]
+                        det = _follow_pick_det_for_class(
+                            dets, float(c[0]), float(c[1]), req.get("class_name"),
+                            max_dist=0.35 * math.hypot(float(fr[0]), float(fr[1])))
                     st = follow_tracker.apply_snap(req["gen"], det) if det is not None else None
                     if st is not None:
                         _follow_fill_target_enu()
@@ -845,23 +888,46 @@ async def _follow_yolo_worker() -> None:
                         _follow_snap_state = "miss"
                     _follow_last_yolo_s = time.monotonic()
                 continue
-            if not follow_tracker.active or not yoloe_finder.config.get("enabled"):
-                continue
-            st0 = follow_tracker.status_dict()
+            # Camera precisa estar viva (frame recente) para o YOLOE rodar.
+            ts = udp_receiver.latest_frame_ts
             now = time.monotonic()
-            if now - _follow_last_yolo_s < 1.0 and int(st0.get("coast") or 0) < 8:
+            if not ts or (now - float(ts)) > 2.5:
+                continue
+            if ts == _yolo_live_frame_ts:
+                continue
+            # Pacing adaptativo: depois de uma inferência de D ms, espera ~0.5*D antes
+            # da próxima (D~700ms -> ~1,05s entre inícios; D~250ms -> ~0,37s).
+            if now < _yolo_live_next_ts:
                 continue
             img = _decode_latest_frame()
             if img is None:
                 continue
             gen = follow_tracker.generation
-            _follow_last_yolo_s = now
+            active = bool(follow_tracker.active)
+            st0 = follow_tracker.status_dict() if active else {}
+            t0 = time.monotonic()
+            _yolo_live_frame_ts = ts
+            _yolo_live_ts = t0
             try:
                 dets = await asyncio.to_thread(yoloe_finder.detect, img)
             except Exception:
                 dets = []
-            if dets and follow_tracker.generation == gen:
-                follow_tracker.apply_async_detections(gen, dets, st0)
+            _yolo_live_ms = (time.monotonic() - t0) * 1000.0
+            _yolo_live_next_ts = time.monotonic() + max(0.10, min(1.5, (_yolo_live_ms / 1000.0) * 0.5))
+            h, w = img.shape[:2]
+            _yolo_live_size = [int(w), int(h)]
+            _yolo_live_dets = [
+                {"class_name": d.get("class_name"), "confidence": d.get("confidence"),
+                 "bbox": [float(v) for v in (d.get("bbox") or [])]}
+                for d in dets if len(d.get("bbox") or []) == 4
+            ]
+            if active and dets and follow_tracker.active and follow_tracker.generation == gen:
+                try:
+                    st_new = follow_tracker.apply_async_detections(gen, dets, st0)
+                    if st_new is not None:
+                        _follow_fill_target_enu()
+                except Exception:
+                    pass
         except Exception:
             _follow_snap_busy = False
 
@@ -1997,6 +2063,8 @@ def api_commands() -> dict:
 class FollowLockRequest(BaseModel):
     x: float
     y: float
+    class_name: str | None = None
+    bbox: list[float] | None = None
 
 
 class FollowControlRequest(BaseModel):
@@ -2027,19 +2095,37 @@ def _follow_fill_target_enu() -> dict | None:
 
 @app.post("/api/follow/lock")
 def api_follow_lock(req: FollowLockRequest) -> dict:
-    """Trava o objeto sob o clique (x,y em pixel da imagem da câmera) NA HORA: caixa por ponto
-    + LK/Kalman no frame atual. O snap YOLOE (classe/tamanho/centro) roda assíncrono no worker
-    e refina a mesma trava — o endpoint não espera o modelo (que leva ~0,6 s na 183 e faria o
-    alvo andar antes de o LK começar)."""
+    """Trava o objeto sob o clique (x,y em pixel da câmera) NA HORA. Se o clique cai numa
+    detecção YOLOE ao vivo (ou o frontend manda a caixa clicada), trava já com classe+bbox
+    reais; senão cai na caixa por ponto + LK/Kalman. O snap YOLOE assíncrono refina a mesma
+    trava no frame do lock (classe/tamanho/centro)."""
     global _follow_snap_req, _follow_snap_state
     frame = _decode_latest_frame()
     if frame is None:
         raise HTTPException(status_code=422, detail="Sem frame da câmera (UDP/RTSP): não dá para travar o alvo.")
-    status = follow_tracker.lock(frame, (req.x, req.y), [])
+    fh, fw = frame.shape[:2]
+    now = time.monotonic()
+    dets: list[dict] = []
+    # 1) detecções YOLOE ao vivo recentes (mesmas caixas desenhadas/clicáveis no frontend)
+    if (_yolo_live_dets and _yolo_live_ts and (now - _yolo_live_ts) <= 2.5
+            and _yolo_live_size == [int(fw), int(fh)]):
+        dets = list(_yolo_live_dets)
+    # 2) caixa da detecção clicada enviada pelo frontend (mais específica; vale mesmo se
+    #    a inferência acabou de completar e o cache ainda não foi atualizado)
+    if req.bbox and len(req.bbox) == 4:
+        try:
+            b = [float(v) for v in req.bbox]
+            if b[2] > b[0] and b[3] > b[1] and b[0] - 2 <= req.x <= b[2] + 2 and b[1] - 2 <= req.y <= b[3] + 2:
+                dets.append({"class_name": req.class_name or "objeto", "confidence": None, "bbox": b})
+        except Exception:
+            pass
+    status = follow_tracker.lock(frame, (req.x, req.y), dets)
     _follow_fill_target_enu()
+    locked_cls = status.get("class_name")
     if yoloe_finder.config.get("enabled"):
         _follow_snap_req = {"gen": follow_tracker.generation, "frame": frame,
-                            "x": float(req.x), "y": float(req.y)}
+                            "x": float(req.x), "y": float(req.y),
+                            "class_name": locked_cls if locked_cls != "ponto" else None}
         _follow_snap_state = "pending"
     else:
         _follow_snap_req = None
@@ -2063,10 +2149,33 @@ def api_follow_release() -> dict:
 
 @app.get("/api/follow/status")
 def api_follow_status() -> dict:
+    age = (time.monotonic() - _yolo_live_ts) * 1000.0 if _yolo_live_ts else None
     return {"ok": True, **follow_tracker.status_dict(),
             "snap_pending": bool(_follow_snap_req is not None or _follow_snap_busy),
             "snap_state": _follow_snap_state,
+            "yolo_enabled": bool(yoloe_finder.config.get("enabled")),
+            "yolo_infer_ms": round(_yolo_live_ms, 1),
+            "yolo_age_ms": round(age, 0) if age is not None else None,
+            "yolo_detections": len(_yolo_live_dets),
             "control_enabled": bool(_follow_control_enabled), "last_cmd": dict(_follow_last_cmd)}
+
+
+@app.get("/api/follow/detections")
+def api_follow_detections() -> dict:
+    """Detecções YOLOE ao vivo (caixas clicáveis no frontend) + estado do tracker."""
+    now = time.monotonic()
+    age = (now - _yolo_live_ts) * 1000.0 if _yolo_live_ts else None
+    st = follow_tracker.status_dict()
+    return {"ok": True, "enabled": bool(yoloe_finder.config.get("enabled")),
+            "detections": [{k: d.get(k) for k in ("class_name", "confidence", "bbox")} for d in _yolo_live_dets],
+            "frame_size": list(_yolo_live_size) if _yolo_live_size else None,
+            "age_ms": round(age, 0) if age is not None else None,
+            "infer_ms": round(_yolo_live_ms, 1),
+            "busy": bool(_follow_snap_busy),
+            "tracker": {"active": bool(st.get("active")), "state": st.get("state"),
+                        "class_name": st.get("class_name"), "bbox": st.get("bbox"),
+                        "center": st.get("center"), "coast": st.get("coast"),
+                        "cv_tracker": st.get("cv_tracker")}}
 
 
 @app.post("/api/follow/control")

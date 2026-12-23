@@ -377,7 +377,8 @@
             <img id="povDroneCam" alt="Câmera UDP do Drone" style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover;pointer-events:none;opacity:0.40" />
             <canvas id="povThree" class="fill" style="position:relative;z-index:2;opacity:0.88"></canvas>
             <div id="povHud" style="position:absolute;left:8px;top:8px;z-index:3;pointer-events:none;background:rgba(8,12,18,.72);color:#7ef0d4;font-size:11px;font-family:ui-monospace,Consolas,monospace;padding:5px 8px;border-radius:6px;border:1px solid rgba(126,240,212,.35)">POV câmera + modelo rastreado: aguardando cena mapeada</div>
-            <div id="followBox" style="position:absolute;z-index:6;pointer-events:none;display:none;border:2px solid #ffa657;border-radius:4px;box-shadow:0 0 8px rgba(255,166,87,.7)"><span id="followBoxLabel" style="position:absolute;top:-18px;left:-2px;background:rgba(8,12,18,.85);color:#ffa657;font-size:11px;padding:1px 6px;border-radius:4px;white-space:nowrap"></span></div>
+            <div id="yoloDets" style="position:absolute;inset:0;z-index:7;pointer-events:none;overflow:hidden"></div>
+            <div id="followBox" style="position:absolute;z-index:8;pointer-events:none;display:none;border:2px solid #ffa657;border-radius:4px;box-shadow:0 0 8px rgba(255,166,87,.7)"><span id="followBoxLabel" style="position:absolute;top:-18px;left:-2px;background:rgba(8,12,18,.85);color:#ffa657;font-size:11px;padding:1px 6px;border-radius:4px;white-space:nowrap"></span></div>
             <canvas id="axesDial" width="300" height="300" style="position:absolute;right:8px;bottom:8px;z-index:5;pointer-events:none;width:150px;height:150px;background:rgba(8,14,22,.60);border:1px solid rgba(126,240,212,.35);border-radius:10px"></canvas>
           </div>
           <div class="mission-bar">
@@ -2169,8 +2170,9 @@
     // cenário <-> câmera, não material do modelo. 0 esconde o 3D e deixa só a câmera.
     $('alpha3d').oninput = () => { $('povThree').style.opacity = $('alpha3d').value; };
 
-    // Follow (base ligada): "Travar alvo" + clique na câmera -> LK/Kalman/YOLOE na 183; caixa sobreposta na imagem.
-    let followArmed = false, followPollTimer = null;
+    // Follow (base ligada): YOLOE sempre ativo -> caixas das classes encontradas sao clicaveis;
+    // clicar numa caixa trava aquele objeto (classe+bbox) e o LK/Kalman/OpenCV/YOLOE segue.
+    let followArmed = false, followPollTimer = null, detsPollTimer = null, detsSig = '';
     function followGeom() {
       const img = $('povDroneCam'); const r = img.getBoundingClientRect();
       const nw = img.naturalWidth || 0, nh = img.naturalHeight || 0;
@@ -2197,7 +2199,7 @@
       box.style.height = Math.max(8, (st.bbox[3] - st.bbox[1]) * g.scale) + 'px';
       const cor = st.state === 'TRACKING' ? '#3fb68b' : (st.state === 'COAST' ? '#ffa657' : '#f85149');
       box.style.borderColor = cor;
-      const lbl = $('followBoxLabel'); if (lbl) { lbl.textContent = `${st.class_name || 'alvo'} · ${st.state}`; lbl.style.color = cor; }
+      const lbl = $('followBoxLabel'); if (lbl) { lbl.textContent = `${st.class_name || 'alvo'} · ${st.state}${st.cv_tracker ? ' · ' + st.cv_tracker.replace('Tracker', '').replace('_create', '') : ''}`; lbl.style.color = cor; }
       const sp = $('followState');
       if (sp) sp.textContent = `Follow: ${st.state} ${st.class_name || ''} coast=${st.coast ?? 0}`;
     }
@@ -2217,18 +2219,86 @@
       try { controls3d.enabled = !on; } catch {}
       const sp = $('followState'); if (sp && on) sp.textContent = 'Follow: clique no objeto na câmera...';
     }
+    async function followLockAt(x, y, extra) {
+      const locked = await followPost('/api/follow/lock', { x, y, ...(extra || {}) });
+      if (locked && locked.active) {
+        followSetArmed(false);
+        followDraw(locked);
+        followStartPoll();
+        if (typeof log === 'function') log(`Follow travado: ${locked.class_name} (${locked.state})${locked.cv_tracker ? ' [' + locked.cv_tracker + ']' : ''}`);
+      } else if (typeof log === 'function') {
+        log('Follow: sem frame da câmera para travar (câmera UDP/RTSP parada?).', 'WARN');
+      }
+      return locked;
+    }
+    function yoloDrawDetections(data) {
+      const host = $('yoloDets'); if (!host) return;
+      const dets = (data && data.enabled && Array.isArray(data.detections)) ? data.detections : [];
+      const fresh = dets.length && (data.age_ms == null || data.age_ms < 3000);
+      const list = fresh ? dets : [];
+      const sig = JSON.stringify([data && data.frame_size, list.map(d => [d.class_name, d.confidence, d.bbox])]);
+      if (sig === detsSig) return;
+      detsSig = sig;
+      host.innerHTML = '';
+      if (!list.length) return;
+      const g = followGeom();
+      const fs = (data && data.frame_size) || null;
+      const sx = fs && fs[0] && g.nw ? (g.nw / fs[0]) : 1;
+      const sy = fs && fs[1] && g.nh ? (g.nh / fs[1]) : 1;
+      list.forEach((d) => {
+        const b = d.bbox; if (!b || b.length !== 4) return;
+        const x1 = b[0] * sx, y1 = b[1] * sy, x2 = b[2] * sx, y2 = b[3] * sy;
+        const el = document.createElement('div');
+        el.style.cssText = 'position:absolute;border:2px solid #38bdf8;border-radius:3px;background:rgba(56,189,248,.10);box-shadow:0 0 6px rgba(56,189,248,.45);pointer-events:auto;cursor:pointer;box-sizing:border-box;';
+        el.style.left = (g.ox + x1 * g.scale) + 'px';
+        el.style.top = (g.oy + y1 * g.scale) + 'px';
+        el.style.width = Math.max(8, (x2 - x1) * g.scale) + 'px';
+        el.style.height = Math.max(8, (y2 - y1) * g.scale) + 'px';
+        const lab = document.createElement('span');
+        lab.textContent = `${d.class_name || 'obj'} ${Number(d.confidence || 0).toFixed(2)}`;
+        lab.style.cssText = 'position:absolute;top:-17px;left:-2px;background:rgba(8,12,18,.88);color:#7dd3fc;font-size:10px;padding:1px 5px;border-radius:3px;white-space:nowrap;pointer-events:none;';
+        el.appendChild(lab);
+        el.title = `Clique para travar: ${d.class_name}`;
+        el.addEventListener('click', async (ev) => {
+          ev.stopPropagation(); ev.preventDefault();
+          const [px, py] = followPoint(ev);
+          const inside = px >= x1 - 2 && px <= x2 + 2 && py >= y1 - 2 && py <= y2 + 2;
+          const lx = inside ? px : Math.round(((b[0] + b[2]) / 2) * sx);
+          const ly = inside ? py : Math.round(((b[1] + b[3]) / 2) * sy);
+          await followLockAt(lx, ly, { class_name: d.class_name, bbox: b });
+        }, true);
+        host.appendChild(el);
+      });
+    }
+    async function yoloPollDetections() {
+      try {
+        const r = await fetch(`${apiBase()}/api/follow/detections`);
+        if (!r.ok) return;
+        const d = await r.json();
+        yoloDrawDetections(d);
+        const sp = $('followState');
+        const tr = (d && d.tracker) || {};
+        if (!followArmed && d && d.enabled && !tr.active && d.age_ms != null && sp) {
+          sp.textContent = `Follow: livre · YOLO ${(d.detections || []).length} det · ${Math.round(d.age_ms)}ms`;
+        }
+      } catch {}
+    }
+    function yoloStartDetsPoll() {
+      if (detsPollTimer) clearInterval(detsPollTimer);
+      yoloPollDetections();
+      detsPollTimer = setInterval(yoloPollDetections, 450);
+    }
     $('btnFollowArm').onclick = () => followSetArmed(!followArmed);
-    $('btnFollowRelease').onclick = async () => { followSetArmed(false); await followPost('/api/follow/release', {}); followDraw(null); if (followPollTimer) { clearInterval(followPollTimer); followPollTimer = null; } $('followState').textContent = 'Follow: livre'; };
+    $('btnFollowRelease').onclick = async () => { followSetArmed(false); await followPost('/api/follow/release', {}); followDraw(null); if (followPollTimer) { clearInterval(followPollTimer); followPollTimer = null; } const sp = $('followState'); if (sp) sp.textContent = 'Follow: livre'; };
     $('followControl').onchange = async (ev) => { await followPost('/api/follow/control', { enabled: !!ev.target.checked }); followPoll(); };
     $('povThree').addEventListener('click', async (ev) => {
       if (!followArmed) return;
       ev.stopPropagation(); ev.preventDefault();
       const [x, y] = followPoint(ev);
       followSetArmed(false);
-      const locked = await followPost('/api/follow/lock', { x, y });
-      if (locked && locked.active) { followDraw(locked); followStartPoll(); if (typeof log === 'function') log(`Follow travado: ${locked.class_name} (${locked.state})`); }
-      else if (typeof log === 'function') log('Follow: sem frame da câmera para travar (câmera UDP/RTSP parada?).', 'WARN');
+      await followLockAt(x, y);
     }, true);
+    yoloStartDetsPoll();
 
     // Horizon & Grid 2.5D
     const hCtx = $('horizonCanvas').getContext('2d');
