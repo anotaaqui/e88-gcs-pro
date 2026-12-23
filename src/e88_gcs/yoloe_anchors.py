@@ -248,7 +248,9 @@ class YoloeAnchorFinder:
 
     def fix_anchors(self, detections: list[dict], depth_points: list[dict], pose: dict,
                     anchors_manager, ref_lat: float, ref_lon: float, ref_alt: float = 0.0,
-                    image_size: tuple[int, int] | None = None) -> list[dict]:
+                    image_size: tuple[int, int] | None = None,
+                    cam_pitch_deg: float | None = None, cam_roll_deg: float | None = None,
+                    cam_yaw_deg: float | None = None) -> list[dict]:
         """Fixa âncoras visuais (Anchor OPTICAL georreferenciada) a partir das detecções na imagem.
         O bounding box 2D (+máscara) do YOLOE corresponde à VOLUMETRIA 3D: AABB dos pontos de
         profundidade dentro da bbox/máscara -> centro = âncora, size_m = (dx,dy,dz), bbox_2d salvo."""
@@ -301,10 +303,13 @@ class YoloeAnchorFinder:
             elif image_size is not None:
                 # sem profundidade na bbox: raio do pé da bbox até o piso z=0 (altitude + pitch/FOV)
                 w, h = image_size
+                cp = self.config.get("camera_pitch_deg", 0.0) if cam_pitch_deg is None else cam_pitch_deg
+                cr = self.config.get("camera_roll_deg", 0.0) if cam_roll_deg is None else cam_roll_deg
+                cyw = self.config.get("camera_yaw_deg", 0.0) if cam_yaw_deg is None else cam_yaw_deg
                 cam = camera_pose(pose, w, h, float(self.config.get("fov_deg", 70.0)),
-                                  cam_pitch_deg=float(self.config.get("camera_pitch_deg", 0.0) or 0.0),
-                                  cam_roll_deg=float(self.config.get("camera_roll_deg", 0.0) or 0.0),
-                                  cam_yaw_deg=float(self.config.get("camera_yaw_deg", 0.0) or 0.0))
+                                  cam_pitch_deg=float(cp or 0.0),
+                                  cam_roll_deg=float(cr or 0.0),
+                                  cam_yaw_deg=float(cyw or 0.0))
                 K = cam["K"]; C = cam["C"]; Rc = cam["Rcw"]
                 u = (x1 + x2) / 2.0; v = y2
                 ray_w = Rc.T @ np.array([(u - K["cx"]) / K["fx"], (v - K["cy"]) / K["fy"], 1.0])

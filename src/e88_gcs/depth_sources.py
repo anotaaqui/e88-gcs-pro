@@ -126,6 +126,115 @@ def camera_pose(pose: dict, w: int, h: int, fov_deg: float, *,
     return {"C": C, "Rcw": Rcw, "K": K}
 
 
+def estimate_floor_plane(disp_map: np.ndarray, w: int, h: int, fov_deg: float,
+                         alt_m: float) -> dict | None:
+    """Estima o plano do piso direto do mapa de inverse-depth (monocular): nao depende
+    do angulo da camera. Ajusta um plano RANSAC na faixa inferior da imagem em coords
+    da camera, extrai pitch/roll ABSOLUTOS da camera em relacao ao piso e a escala
+    metrica usando a altura da camera (alt_m) sobre o piso.
+
+    Convencao: pitch + = camera olhando para cima (igual camera_pose). Retorna None
+    quando nao ha piso confiavel ou altitude invalida."""
+    try:
+        if disp_map is None or getattr(disp_map, "ndim", 0) != 2:
+            return None
+        alt = float(alt_m or 0.0)
+        K = intrinsics(w, h, fov_deg)
+        fx, fy, cx, cy = K["fx"], K["fy"], K["cx"], K["cy"]
+        # faixa inferior central (onde o piso aparece na camera inclinada para baixo/frente)
+        v0, v1 = int(h * 0.72), max(int(h * 0.73), int(h * 0.995))
+        u0, u1 = int(w * 0.10), max(int(w * 0.11), int(w * 0.90))
+        step_v = max(2, (v1 - v0) // 70)
+        step_u = max(2, (u1 - u0) // 90)
+        vs = np.arange(v0, v1, step_v)
+        us = np.arange(u0, u1, step_u)
+        if len(vs) < 3 or len(us) < 3:
+            return None
+        sub = disp_map[np.ix_(vs, us)]
+        vv, uu = np.meshgrid(vs, us, indexing="ij")
+        valid = np.isfinite(sub) & (sub > 1e-5)
+        if int(valid.sum()) < 40:
+            return None
+        u = uu[valid].astype(float)
+        v = vv[valid].astype(float)
+        d = sub[valid].astype(float)
+        z = 1.0 / d
+        med_z = float(np.median(z))
+        if not math.isfinite(med_z) or med_z <= 1e-9:
+            return None
+        # pontos em coords da camera (x direita, y baixo, z frente), normalizados p/ estabilidade
+        P = np.stack([(u - cx) / fx * z, (v - cy) / fy * z, z], axis=1) / med_z
+        if not np.all(np.isfinite(P)):
+            return None
+        N = len(P)
+        rng = np.random.default_rng(12345)
+        thr = 0.035
+        best_in = None
+        best_n = None
+        best_score = 0
+        iters = min(160, max(60, N // 3))
+        for _ in range(iters):
+            idx = rng.choice(N, 3, replace=False)
+            p0, p1, p2 = P[idx[0]], P[idx[1]], P[idx[2]]
+            n = np.cross(p1 - p0, p2 - p0)
+            nn = float(np.linalg.norm(n))
+            if nn < 1e-7:
+                continue
+            n = n / nn
+            if n[1] > 0.0:
+                n = -n  # normal apontando para CIMA (y da camera e p/ baixo)
+            dist = np.abs((P - p0) @ n)
+            inl = dist < thr
+            score = int(inl.sum())
+            if score > best_score:
+                best_score = score
+                best_in = inl
+                best_n = n
+        if best_in is None or best_score < max(30, int(0.35 * N)):
+            return None
+        # refinamento por SVD nos inliers
+        Pin = P[best_in]
+        cmean = Pin.mean(axis=0)
+        try:
+            _, _, vt = np.linalg.svd(Pin - cmean, full_matrices=False)
+            n = vt[-1]
+        except Exception:
+            n = best_n
+        nn = float(np.linalg.norm(n))
+        if nn < 1e-9:
+            return None
+        n = n / nn
+        if n[1] > 0.0:
+            n = -n
+        dist = np.abs((Pin - cmean) @ n)
+        inlier_ratio = float(len(Pin)) / float(N)
+        res_med = float(np.median(dist))
+        if inlier_ratio < 0.35 or res_med > 0.06:
+            return None
+        if abs(float(n[1])) < 0.35:
+            return None  # plano muito inclinado (nao parece piso visto pela camera)
+        # distancia camera->plano em unidades relativas do modelo (des-normalizando med_z)
+        cnorm = float(np.mean(Pin @ n))  # negativo (normal p/ cima)
+        dist_rel = -cnorm * med_z
+        if not math.isfinite(dist_rel) or dist_rel <= 1e-9:
+            return None
+        pitch = math.degrees(math.atan2(float(n[2]), math.hypot(float(n[0]), float(n[1]))))
+        roll = math.degrees(math.atan2(-float(n[0]), -float(n[1])))
+        if not (-89.0 <= pitch <= 89.0):
+            return None
+        scale = (alt / dist_rel) if alt > 0.15 else None
+        return {
+            "pitch_deg": round(pitch, 2),
+            "roll_deg": round(roll, 2),
+            "scale": scale,
+            "inlier_ratio": round(inlier_ratio, 3),
+            "residual": round(res_med, 4),
+            "normal": [round(float(v), 4) for v in n],
+        }
+    except Exception:
+        return None
+
+
 def _ray_cam(u: float, v: float, K: dict) -> np.ndarray:
     return np.array([(u - K["cx"]) / K["fx"], (v - K["cy"]) / K["fy"], 1.0])
 
@@ -175,8 +284,42 @@ class DepthPipeline:
         self._model_input = None
         self._model_output = None
         self._model_size = None
+        self._floor_ema: dict | None = None
         self.last_result: dict | None = None
         self.last_error: str | None = None
+
+    def _absolute_camera(self, pose: dict, w: int, h: int, pitch_deg: float, roll_deg: float) -> dict:
+        """Camera com atitude ABSOLUTA em relacao ao piso (estimada do depth map; sem mount)."""
+        p = dict(pose)
+        p["pitch_deg"] = float(pitch_deg)
+        p["roll_deg"] = float(roll_deg)
+        return camera_pose(p, w, h, float(self.config["fov_deg"]))
+
+    def auto_floor_calibration(self, disp_map: np.ndarray, pose: dict, w: int, h: int) -> dict | None:
+        """Pitch/roll da camera e escala metrica pelo plano do piso estimado do proprio
+        mapa de profundidade: nao depende do angulo de montagem/inclinacao da camera."""
+        fl = estimate_floor_plane(disp_map, w, h, float(self.config["fov_deg"]),
+                                  float(pose.get("alt_m", 0.0) or 0.0))
+        if fl is None:
+            return None
+        ema = self._floor_ema
+        if ema and abs(fl["pitch_deg"] - ema["pitch_deg"]) < 25.0 and abs(fl["roll_deg"] - ema["roll_deg"]) < 25.0:
+            a = 0.4
+            sm = dict(fl)
+            sm["pitch_deg"] = round(ema["pitch_deg"] * (1.0 - a) + fl["pitch_deg"] * a, 2)
+            sm["roll_deg"] = round(ema["roll_deg"] * (1.0 - a) + fl["roll_deg"] * a, 2)
+            try:
+                if ema.get("scale") and fl.get("scale"):
+                    sm["scale"] = float(math.exp(math.log(max(float(ema["scale"]), 1e-9)) * (1.0 - a)
+                                                 + math.log(max(float(fl["scale"]), 1e-9)) * a))
+                else:
+                    sm["scale"] = fl.get("scale") or ema.get("scale")
+            except Exception:
+                pass
+            self._floor_ema = sm
+            return sm
+        self._floor_ema = dict(fl)
+        return fl
 
     def _camera(self, pose: dict, w: int, h: int) -> dict:
         c = self.config
@@ -464,13 +607,15 @@ class DepthPipeline:
         return z_ref * d_ref, "piso"
 
     def _build_model_points(self, img: np.ndarray, pose: dict, disp_map: np.ndarray, scale: float,
-                            inv_c: float = 0.0) -> list[dict]:
+                            inv_c: float = 0.0, cam: dict | None = None) -> list[dict]:
         """Pontos ENU do modelo monocular com escala fornecida (pair baseline ou piso/config).
 
         depth = scale / (disp + inv_c·scale)  (inv_c=0 => depth = scale/disp, caso clássico).
+        `cam` opcional: pose de camera absoluta (ex.: pitch/roll estimados pelo piso).
         """
         h, w = img.shape[:2]
-        cam = self._camera(pose, w, h)
+        if cam is None:
+            cam = self._camera(pose, w, h)
         min_d, max_d = float(self.config["min_depth_m"]), float(self.config["max_depth_m"])
         step = int(self.config["sample_step_px"])
         K = cam["K"]; Rcw = cam["Rcw"]; C = cam["C"]
@@ -502,9 +647,9 @@ class DepthPipeline:
         return self._infer_model_disp(img)
 
     def model_points_with_scale(self, img: np.ndarray, pose: dict, disp_map: np.ndarray, scale: float,
-                                inv_c: float = 0.0) -> list[dict]:
+                                inv_c: float = 0.0, cam: dict | None = None) -> list[dict]:
         """Público: pontos do monocular com escala externa (baseline/disparidade do par) e offset afim."""
-        return self._build_model_points(img, pose, disp_map, scale, inv_c=inv_c)
+        return self._build_model_points(img, pose, disp_map, scale, inv_c=inv_c, cam=cam)
 
     def _process_model(self, img: np.ndarray, pose: dict) -> dict:
         disp_map, err = self._infer_model_disp(img)
@@ -512,19 +657,34 @@ class DepthPipeline:
             return {"points": [], "reason": err or "modelo_indisponivel"}
         h, w = img.shape[:2]
         # Disparidade/inverse-depth: maior = mais perto. Escala métrica:
-        # (a) configurada (model_scale>0) -> depth = scale / disp ; (b) calibrada pelo piso (fallback legado).
+        # (a) configurada (model_scale>0); (b) piso automatico do depth map (nao depende
+        # do angulo da camera); (c) fallback legado pelo pixel de piso com pose configurada.
         scale = float(self.config.get("model_scale", 0.0) or 0.0)
         calib = "config"
+        auto = self.auto_floor_calibration(disp_map, pose, w, h)
+        cam_auto = None
+        if auto is not None:
+            cam_auto = self._absolute_camera(pose, w, h, auto["pitch_deg"], auto["roll_deg"])
         if scale <= 0.0:
-            scale, r = self._scale_from_floor(disp_map, pose, w, h)
-            if scale is None:
-                return {"points": [], "reason": r}
-            calib = r
+            if auto is not None and auto.get("scale"):
+                scale = float(auto["scale"])
+                calib = "auto_piso"
+            else:
+                scale, r = self._scale_from_floor(disp_map, pose, w, h)
+                if scale is None:
+                    return {"points": [], "reason": r}
+                calib = r
         if not np.isfinite(scale) or scale <= 0:
             return {"points": [], "reason": "escala_invalida"}
-        pts = self._build_model_points(img, pose, disp_map, scale)
-        return {"points": pts, "reason": None if pts else "sem_pontos_validos", "model_scale": round(scale, 4),
-                "calibration": calib}
+        pts = self._build_model_points(img, pose, disp_map, scale, cam=cam_auto)
+        out = {"points": pts, "reason": None if pts else "sem_pontos_validos", "model_scale": round(scale, 4),
+               "calibration": calib}
+        if auto is not None:
+            out["camera_pitch_deg"] = auto["pitch_deg"]
+            out["camera_roll_deg"] = auto["roll_deg"]
+            out["camera_auto"] = True
+            out["floor_inlier_ratio"] = auto.get("inlier_ratio")
+        return out
 
 
 def prune_interior_points(points: list[dict], voxel_m: float = 0.15) -> list[dict]:

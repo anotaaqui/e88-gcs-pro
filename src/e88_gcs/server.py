@@ -605,13 +605,19 @@ udp_receiver = DroneUdpReceiver(
 )
 video_source = VideoSourceManager(udp_receiver)
 _saved_video = db.get_kv("video_source")
-if isinstance(_saved_video, dict) and _saved_video.get("url"):
-    try:
-        video_source.configure(str(_saved_video["url"]))
-        if _saved_video.get("running"):
-            video_source.start()
-    except Exception:
-        pass
+try:
+    _video_boot_url = str((_saved_video or {}).get("url") or "") if isinstance(_saved_video, dict) else ""
+    if not _video_boot_url:
+        _native_boot = db.get_kv("e88_native_config")
+        _prof_boot = (_native_boot or {}).get("profile") if isinstance(_native_boot, dict) else "e88pro_7099_legacy9"
+        _video_boot_url = str((E88_NATIVE_PROFILES.get(str(_prof_boot)) or {}).get("video_url") or "")
+    if _video_boot_url:
+        # Sempre sobe a captura no boot (RTSP do drone); o VideoSourceManager reconecta sozinho.
+        video_source.configure(_video_boot_url)
+        video_source.start(_video_boot_url)
+        db.set_kv("video_source", {"url": _video_boot_url, "running": True})
+except Exception:
+    pass
 
 
 def _persist_manual_location(lat: float, lon: float, alt_m: float, lock_gps: bool, source: str = "manual") -> dict:
@@ -769,8 +775,15 @@ def _run_depth_yolo(image_bgr, pose: dict, force_yolo: bool = False) -> dict:
             ekf = controller.ekf.snapshot()
             pose_w = {"east_m": ekf["east_m"], "north_m": ekf["north_m"], "alt_m": ekf["alt_m"],
                       "yaw_deg": ekf["yaw_deg"], "roll_deg": ekf["roll_deg"], "pitch_deg": ekf["pitch_deg"]}
+            anchor_cam_kw: dict = {}
+            if dres.get("camera_auto"):
+                # Piso automatico ja estimou pitch/roll absolutos da camera (independe do mount)
+                pose_w = {**pose_w, "pitch_deg": dres.get("camera_pitch_deg", 0.0),
+                          "roll_deg": dres.get("camera_roll_deg", 0.0)}
+                anchor_cam_kw = {"cam_pitch_deg": 0.0, "cam_roll_deg": 0.0, "cam_yaw_deg": 0.0}
             fixed = yoloe_finder.fix_anchors(dets, pts, pose_w, controller.anchors, ref_lat, ref_lon,
-                                             controller.state.ref_alt or 0.0, image_size=(w, h))
+                                             controller.state.ref_alt or 0.0, image_size=(w, h),
+                                             **anchor_cam_kw)
             out["anchors_fixed"] = fixed
     if out["cloud_added"] or out["anchors_fixed"] or (out.get("dense_mesh") or {}).get("faces_added"):
         _maybe_persist_dynamic()
@@ -1117,6 +1130,7 @@ def _run_pair_yolo(img1_bgr, img2_bgr, pose1: dict, pose2: dict, b_cmd_m: float,
     step = int(cfg.get("sample_step_px", 12) or 12)
     min_d, max_d = float(cfg.get("min_depth_m", 0.4)), float(cfg.get("max_depth_m", 25.0))
 
+    pair_auto = None
     if src == "binocular":
         pts, meta = disparity_to_points(disp_res, img1_bgr, pose1, b_m, fov, step_px=step,
                                         min_depth_m=min_d, max_depth_m=max_d, **cam_kw)
@@ -1137,12 +1151,22 @@ def _run_pair_yolo(img1_bgr, img2_bgr, pose1: dict, pose2: dict, b_cmd_m: float,
             return out
         scale = float(cal["scale"])
         off = float(cal.get("offset", 0.0) or 0.0)
-        pts = depth_pipeline.model_points_with_scale(img1_bgr, pose1, disp_mono, scale, inv_c=off)
+        # Escala vem do par (independe do piso); orientacao/pitch/roll absolutos da camera
+        # vem do plano do piso estimado no depth monocular (independe do mount).
+        pair_auto = depth_pipeline.auto_floor_calibration(disp_mono, pose1, w, h)
+        cam_auto_pair = None
+        if pair_auto is not None:
+            cam_auto_pair = depth_pipeline._absolute_camera(pose1, w, h, pair_auto["pitch_deg"], pair_auto["roll_deg"])
+        pts = depth_pipeline.model_points_with_scale(img1_bgr, pose1, disp_mono, scale, inv_c=off, cam=cam_auto_pair)
         out["depth"] = {"source": "model", "calibration": "pair_baseline", "model_scale": round(scale, 4),
                         "model_offset": round(off, 6),
                         "baseline_m": base["baseline_m"], "baseline_sigma_m": base["sigma_m"],
                         "baseline_source": base["source"], "calibrate_samples": cal.get("samples"),
                         "disparity_valid_pct": meta_valid_pct(disp_res), "reason": None if pts else "sem_pontos_validos"}
+        if pair_auto is not None:
+            out["depth"]["camera_pitch_deg"] = pair_auto["pitch_deg"]
+            out["depth"]["camera_roll_deg"] = pair_auto["roll_deg"]
+            out["depth"]["camera_auto"] = True
     else:  # orb: triangulação por pose entre as duas capturas (mesma lógica do ORB), usa baseline do par
         pts, meta = disparity_to_points(disp_res, img1_bgr, pose1, b_m, fov, step_px=step,
                                         min_depth_m=min_d, max_depth_m=max_d, **cam_kw)
@@ -1167,8 +1191,14 @@ def _run_pair_yolo(img1_bgr, img2_bgr, pose1: dict, pose2: dict, b_cmd_m: float,
         out["detections"] = [{k: v for k, v in d.items() if k != "mask_polygons"} for d in dets]
         ref_lat, ref_lon = controller.state.ref_lat, controller.state.ref_lon
         if dets and ref_lat is not None and ref_lon is not None:
-            fixed = yoloe_finder.fix_anchors(dets, pts, pose1, controller.anchors, ref_lat, ref_lon,
-                                             controller.state.ref_alt or 0.0, image_size=(w, h))
+            pose_anchor = pose1
+            anchor_cam_kw: dict = {}
+            if pair_auto is not None:
+                pose_anchor = {**pose1, "pitch_deg": pair_auto["pitch_deg"], "roll_deg": pair_auto["roll_deg"]}
+                anchor_cam_kw = {"cam_pitch_deg": 0.0, "cam_roll_deg": 0.0, "cam_yaw_deg": 0.0}
+            fixed = yoloe_finder.fix_anchors(dets, pts, pose_anchor, controller.anchors, ref_lat, ref_lon,
+                                             controller.state.ref_alt or 0.0, image_size=(w, h),
+                                             **anchor_cam_kw)
             out["anchors_fixed"] = fixed
 
     out["ok"] = True
@@ -1751,6 +1781,7 @@ def api_e88_ligar() -> dict:
                 video_source.configure(vurl)
             if not vst.get("running"):
                 video_source.start(vurl)
+            db.set_kv("video_source", {"url": vurl, "running": True})
     except Exception:
         pass
     return {"ok": bool(native and native.get("ok")), "armed": True, "mode": "FREE",

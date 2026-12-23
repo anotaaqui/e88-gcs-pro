@@ -2617,6 +2617,28 @@
       } catch {}
     }
 
+    // Stream da câmera: MJPEG como base (sobe junto com o app e reconecta em erro);
+    // quando o WS manda drone_frame (data URL), a imagem ao vivo usa o frame do WS e
+    // volta ao MJPEG se o WS cair (nunca fica área preta por conexão morta).
+    function povCamStreamUrl() { return `${apiBase()}/stream/drone.mjpg?t=${Date.now()}`; }
+    function povCamUseMjpeg() {
+      const img = $('povDroneCam'); if (!img) return;
+      const u = povCamStreamUrl();
+      if (img.dataset.mjpeg === '1' && img.src && img.src.indexOf('/stream/drone.mjpg') >= 0) return;
+      img.dataset.mjpeg = '1';
+      img.src = u;
+    }
+    const _povImg0 = $('povDroneCam');
+    if (_povImg0) {
+      _povImg0.dataset.mjpeg = '1';
+      _povImg0.onerror = () => {
+        if (String(_povImg0.src || '').indexOf('/stream/drone.mjpg') >= 0) {
+          _povImg0.dataset.mjpeg = '0';
+          setTimeout(() => { if (String(_povImg0.src || '').indexOf('/stream/drone.mjpg') >= 0 || _povImg0.dataset.mjpeg !== '1') povCamUseMjpeg(); }, 1500);
+        }
+      };
+      if (!_povImg0.getAttribute('src')) povCamUseMjpeg();
+    }
     // WS & UDP bind
     $('btnUdpBind').onclick = async () => {
       const port = parseInt($('udpPort').value, 10) || 8888;
@@ -2772,13 +2794,16 @@
       ws.onopen = () => { $('linkPill').textContent = 'LINK OK'; $('linkPill').className = 'pill ok'; log('WebSocket conectado (telemetria ao vivo).'); };
       ws.onclose = () => {
         $('linkPill').textContent = 'NO LINK'; $('linkPill').className = 'pill err';
+        // Sem WS: garante o stream MJPEG da câmera na área de vídeo.
+        try { const im = $('povDroneCam'); if (im) { im.dataset.mjpeg = '0'; povCamUseMjpeg(); } } catch {}
         if (!wsUserClosed) setTimeout(connectWs, 3000);
       };
       ws.onmessage = ev => {
         let msg;
         try { msg = JSON.parse(ev.data); } catch { return; }
         if (msg.type === 'drone_frame' && msg.data_b64) {
-          $('povDroneCam').src = `data:${msg.mime || 'image/jpeg'};base64,${msg.data_b64}`;
+          const im = $('povDroneCam');
+          if (im) { im.dataset.mjpeg = '0'; im.src = `data:${msg.mime || 'image/jpeg'};base64,${msg.data_b64}`; }
           return;
         }
         applyStatus(msg.status || msg);
