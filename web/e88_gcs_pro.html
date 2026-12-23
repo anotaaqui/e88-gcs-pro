@@ -294,7 +294,6 @@
     <button id="btnArm" class="ok">ARM</button>
     <button id="btnDisarm" class="err">DISARM</button>
     <button id="btnOpenE88Remote" class="primary" title="Abre o Controle E88 simulado (controle na tela, teclado e gamepad)">🎮 Controle E88</button>
-    <button id="btnOpenE88CfgTop" title="Avançado: transporte, bridge C3, perfil e mapeamento">⚙ Avançado</button>
     <span class="layout-tools">
       <button id="btnOptionsMenu" title="Opções do painel: visibilidade das janelas">⚙ Opções</button>
       <span class="hint">Arraste pelo título · redimensione pelo canto · duplo clique maximiza</span>
@@ -1643,13 +1642,6 @@
         e88ReleasePointers(); e88KeysDown.clear();
         e88MaybeSendRc({ roll: 0, pitch: 0, throttle: 0, yaw: 0 }, false);
       };
-      const openCfg = () => {
-        const p = $('boxE88Cfg');
-        if (p) { p.classList.remove('collapsed'); if (typeof window.__e88BringToFront === 'function') window.__e88BringToFront(p); }
-        e88EnsureC3Serial().then(() => e88LoadBridgeStatus());
-      };
-      if ($('btnOpenE88Cfg')) $('btnOpenE88Cfg').onclick = openCfg;
-      if ($('btnOpenE88CfgTop')) $('btnOpenE88CfgTop').onclick = openCfg;
       if ($('btnCloseE88Cfg')) $('btnCloseE88Cfg').onclick = () => { const p = $('boxE88Cfg'); if (p) p.classList.add('collapsed'); };
       if ($('e88BridgeScanSel')) $('e88BridgeScanSel').onchange = () => {
         const v = $('e88BridgeScanSel').value;
@@ -4240,7 +4232,6 @@
       <div class="e88-remote">
         <div class="e88-ctrl-head">
           <div class="kv" style="flex:1"><div class="k">Link E88</div><div id="e88LinkStatus" class="v">desligado</div></div>
-          <button id="btnOpenE88Cfg" title="Avançado: transporte, bridge C3, perfil e mapeamento">⚙ Avançado</button>
         </div>
         <div id="e88Health">
           <div class="e88-hrow" id="e88H1"><span>⏳</span><span><b>Base ↔ C3 (USB)</b></span></div>
