@@ -300,6 +300,15 @@ try:
             controller.set_mode(FlightMode.FREE)
 except Exception:
     pass
+# Auto-conecta a serial do C3 no boot (se o C3 estiver na COM6 e houver bridge salvo),
+# senao o link nativo cairia para UDP e a base no Wi-Fi local nao alcancaria o drone.
+try:
+    _saved_c3 = db.get_kv("c3_bridge_config")
+    if isinstance(_saved_c3, dict) and _saved_c3.get("ssid"):
+        if any(str(p.get("device", "")).upper() == "COM6" for p in c3_serial.available_ports()):
+            c3_serial.connect("COM6", 115200)
+except Exception:
+    pass
 
 ws_clients: set[WebSocket] = set()
 
@@ -1662,14 +1671,34 @@ def api_e88_ligar() -> dict:
 
 @app.post("/api/unlock")
 def api_unlock() -> dict:
-    """Destravar hélices (flag unlock 0x40 no E88 nativo) sem decolar: arma + FREE e envia unlock."""
+    """Recurso DESTRAVAR HELICE (igual ao controle fisico): garante link nativo ligado,
+    zera sticks, calibra giro (0x80) e envia unlock (0x40) sem decolar."""
+    st = e88_native.status()
+    cfg = st["config"]
+    if not cfg.get("enabled"):
+        e88_native.configure(enabled=True, transport=cfg.get("transport", "udp"),
+                             allow_flight_commands=True, deadman=True)
+        _persist_native_config()
     controller.set_mode(FlightMode.FREE)
     controller.set_arm(True)
-    native = None
-    if e88_native.status()["config"].get("enabled"):
-        native = e88_native.action("unlock")
-    return {"ok": True, "armed": True, "mode": "FREE", "native": native,
-            "hint": "hélices destravadas; empurre o throttle para cima para subir"}
+    # Eixos neutros: o comando de unlock nao pode sair com stick/trim puxando.
+    try:
+        controller.set_rc(RcSetpoint())
+        e88_native.set_rc(0.0, 0.0, 0.0, 0.0)
+    except Exception:
+        pass
+    # Ordem do controle fisico: calibrar giro primeiro, depois destravar helice.
+    steps = []
+    cal = e88_native.action("calibrate_gyro")
+    steps.append({"action": "calibrate_gyro", **cal})
+    if cal.get("ok"):
+        time.sleep(float(cal.get("duration_ms", 650)) / 1000.0 + 0.12)
+    native = e88_native.action("unlock")
+    steps.append({"action": "unlock", **native})
+    ok = bool(native and native.get("ok"))
+    return {"ok": ok, "armed": True, "mode": "FREE", "native": native, "steps": steps,
+            "hint": ("hélices destravadas; empurre o throttle para cima para subir" if ok
+                     else f"falha ao destravar: {(native or {}).get('error', 'link indisponivel')}")}
 
 
 @app.post("/api/takeoff")

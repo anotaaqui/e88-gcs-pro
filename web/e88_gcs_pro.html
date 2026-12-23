@@ -1233,7 +1233,12 @@
       const nativeAction = (name) => postApi('/api/e88/native/action', { action: name });
       let r = null;
       if (action === 'start_pair') r = await e88LigarDrone();
-      else if (action === 'unlock_props') r = await postApi('/api/unlock', {});
+      else if (action === 'unlock_props') {
+        // Recurso DESTRAVAR: se o link estiver desligado, liga primeiro; depois
+        // calibra giro (0x80) + unlock (0x40) com eixos neutros.
+        if (!e88LinkInfo.enabled) await e88LigarDrone();
+        r = await postApi('/api/unlock', {});
+      }
       else if (action === 'subir_motor') {
         // Igual ao controle fisico: se o link estiver desligado, faz o LIGAR/PAREAR
         // (calibra giro 0x80 + destrava 0x40) e entao o pulso de throttle que liga os motores.
