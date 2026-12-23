@@ -50,6 +50,7 @@ from .pair_depth import (
     image_motion_check,
     warp_second_to_first,
 )
+from .capture_model import CaptureModelPipeline
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 WEB_HTML = BASE_DIR / "web" / "e88_gcs_pro.html"
@@ -88,6 +89,16 @@ pair_session: dict[str, Any] = {
     "last_step": None, "last_error": None, "started_at": None, "finished_at": None,
 }
 _pair_task: asyncio.Task | None = None
+# Captura -> processa -> modela MONOCULAR ancorado (voo livre, 1 botao): coleta
+# frames+pose EKF, seleciona nitidos/sem duplicar, profundidade monocular por
+# keyframe e correcao da nuvem/pose ancorando pela similaridade ORB com os
+# vizinhos (triangulacao multi-vista). Sem par pseudo-estereo.
+capture_model = CaptureModelPipeline(
+    mono_points=lambda img, pose: _mono_points_for_capture(img, pose),
+    ingest_points=lambda img, pose, pts, meta: _capture_ingest(img, pose, pts, meta),
+    fov_deg=70.0,
+)
+_capture_task: asyncio.Task | None = None
 
 
 def _current_mesh_rev() -> int:
@@ -757,7 +768,18 @@ def _run_depth_yolo(image_bgr, pose: dict, force_yolo: bool = False) -> dict:
     if image_bgr is None or image_bgr.size == 0:
         return out
     dres = depth_pipeline.process_frame(image_bgr, pose)
-    pts = dres.get("points") or []
+    return _ingest_mono_points(image_bgr, pose, dres.get("points") or [], dres, force_yolo=force_yolo)
+
+
+def _ingest_mono_points(image_bgr, pose: dict, pts: list, meta: dict, force_yolo: bool = False,
+                        src: str | None = None, anchor_pose: dict | None = None) -> dict:
+    """Pontos (ja na pose dada) -> casca externa + nuvem + malha densa + YOLOE/ancoras.
+
+    `anchor_pose` permite ancorar as amostras YOLOE na pose historica do frame
+    (captura->modela); sem ela, vale o comportamento ao vivo (pose atual do EKF).
+    """
+    out: dict = {"depth": None, "cloud_added": 0, "detections": [], "anchors_fixed": []}
+    dres = meta or {}
     # Casca externa (padrão leve): exclui pontos internos/duplicados antes de entrar na nuvem.
     if depth_pipeline.config.get("surface_only", True):
         pts_cloud = prune_interior_points(pts, float(depth_pipeline.config.get("surface_voxel_m", 0.15) or 0.15))
@@ -766,7 +788,7 @@ def _run_depth_yolo(image_bgr, pose: dict, force_yolo: bool = False) -> dict:
     out["cloud_added"] = _ingest_depth_points(pts_cloud)
     out["cloud_pruned"] = max(0, len(pts) - len(pts_cloud))
     # Malha densa da grade de profundidade (faces texturizadas) — binocular e image-to-depth.
-    src = str(depth_pipeline.config.get("source", "off"))
+    src = str(src or dres.get("source") or depth_pipeline.config.get("source", "off"))
     if depth_pipeline.config.get("dense_mesh", True) and len(pts) >= 6 and src in ("binocular", "model"):
         step_px = int(depth_pipeline.config.get("sample_step_px", 14) or 14)
         max_edge = 1.0 if src == "binocular" else 1.2
@@ -792,9 +814,12 @@ def _run_depth_yolo(image_bgr, pose: dict, force_yolo: bool = False) -> dict:
         ref_lat, ref_lon = controller.state.ref_lat, controller.state.ref_lon
         if dets and ref_lat is not None and ref_lon is not None:
             h, w = yolo_img.shape[:2]
-            ekf = controller.ekf.snapshot()
-            pose_w = {"east_m": ekf["east_m"], "north_m": ekf["north_m"], "alt_m": ekf["alt_m"],
-                      "yaw_deg": ekf["yaw_deg"], "roll_deg": ekf["roll_deg"], "pitch_deg": ekf["pitch_deg"]}
+            if anchor_pose is not None:
+                pose_w = dict(anchor_pose)
+            else:
+                ekf = controller.ekf.snapshot()
+                pose_w = {"east_m": ekf["east_m"], "north_m": ekf["north_m"], "alt_m": ekf["alt_m"],
+                          "yaw_deg": ekf["yaw_deg"], "roll_deg": ekf["roll_deg"], "pitch_deg": ekf["pitch_deg"]}
             anchor_cam_kw: dict = {}
             if dres.get("camera_auto"):
                 # Piso automatico ja estimou pitch/roll absolutos da camera (independe do mount)
@@ -812,6 +837,50 @@ def _run_depth_yolo(image_bgr, pose: dict, force_yolo: bool = False) -> dict:
     return out
 
 
+def _mono_points_for_capture(img, pose: dict) -> tuple[list[dict], dict]:
+    """Monocular de UM frame (sem par): imagem->profundidade + escala pelo piso automatico.
+
+    Mesma matematica de DepthPipeline._process_model, mas exposta em pontos para o
+    pipeline ancorar/corrigir a nuvem pela similaridade entre keyframes antes de ingerir.
+    """
+    if img is None or img.size == 0:
+        return [], {"reason": "imagem_invalida", "source": "model"}
+    disp_mono, err = depth_pipeline.model_disp_map(img)
+    if err or disp_mono is None:
+        return [], {"reason": err or "modelo_indisponivel", "source": "model"}
+    h, w = img.shape[:2]
+    auto = depth_pipeline.auto_floor_calibration(disp_mono, pose, w, h)
+    cam_auto = None
+    if auto is not None:
+        cam_auto = depth_pipeline._absolute_camera(pose, w, h, auto["pitch_deg"], auto["roll_deg"])
+    scale = float(depth_pipeline.config.get("model_scale", 0.0) or 0.0)
+    calib = "config"
+    if scale <= 0.0:
+        if auto is not None and auto.get("scale"):
+            scale = float(auto["scale"])
+            calib = "auto_piso"
+        else:
+            scale, r = depth_pipeline._scale_from_floor(disp_mono, pose, w, h)
+            if scale is None:
+                return [], {"reason": r, "source": "model"}
+            calib = r
+    if not math.isfinite(scale) or scale <= 0:
+        return [], {"reason": "escala_invalida", "source": "model"}
+    pts = depth_pipeline.model_points_with_scale(img, pose, disp_mono, scale, cam=cam_auto)
+    meta: dict[str, Any] = {"source": "model", "model_scale": round(scale, 4), "calibration": calib,
+                            "reason": None if pts else "sem_pontos_validos"}
+    if auto is not None:
+        meta["camera_pitch_deg"] = auto["pitch_deg"]
+        meta["camera_roll_deg"] = auto["roll_deg"]
+        meta["camera_auto"] = True
+    return pts, meta
+
+
+def _capture_ingest(img, pose: dict, pts: list[dict], meta: dict) -> dict:
+    """Ingere os pontos monoculares CORRIGIDOS ancorando YOLOE na pose ancorada do keyframe."""
+    return _ingest_mono_points(img, pose, pts, meta, force_yolo=False, src="model", anchor_pose=pose)
+
+
 async def _depth_ticker() -> None:
     """Durante o mapeamento: cada frame novo da câmera gera nuvem/faces (profundidade) + âncoras (YOLOE)."""
     global _last_depth_frame_ts
@@ -822,6 +891,9 @@ async def _depth_ticker() -> None:
                 continue
             # No mapeamento por passo em par a captura é event-driven (_pair_mapping_loop): sem polling duplicado.
             if pair_session.get("active"):
+                continue
+            # Captura->modela livre coleta tudo e processa ao parar: sem processar ao vivo (duplicaria a nuvem).
+            if capture_model.recording or capture_model.processing:
                 continue
             if depth_pipeline.config.get("source", "off") == "off" and not yoloe_finder.config.get("enabled"):
                 continue
@@ -837,6 +909,25 @@ async def _depth_ticker() -> None:
             pose = {"east_m": ekf["east_m"], "north_m": ekf["north_m"], "alt_m": ekf["alt_m"],
                     "yaw_deg": ekf["yaw_deg"], "roll_deg": ekf["roll_deg"], "pitch_deg": ekf["pitch_deg"]}
             _run_depth_yolo(img, pose)
+        except Exception:
+            pass
+
+
+async def _capture_model_ticker() -> None:
+    """Durante a gravacao livre: frame novo do slot de video + pose EKF -> coleta do pipeline."""
+    while True:
+        await asyncio.sleep(0.12)
+        try:
+            if not capture_model.recording:
+                continue
+            ts = udp_receiver.latest_frame_ts
+            if not ts:
+                continue
+            img = await asyncio.to_thread(_decode_latest_frame)
+            if img is None:
+                continue
+            pose = _ekf_pose_dict()
+            await asyncio.to_thread(capture_model.collect, img, pose, float(ts))
         except Exception:
             pass
 
@@ -1376,6 +1467,72 @@ def api_mapping_pairs_status() -> dict:
     return {"ok": True, "pair_mapping": dict(pair_session), "matcher": pair_matcher.status()}
 
 
+# ===== Captura -> processa -> modela (voo livre, 1 botao) =====
+
+class CaptureModelStartRequest(BaseModel):
+    config: dict[str, Any] | None = None
+
+
+class CaptureModelStopRequest(BaseModel):
+    process: bool = True
+
+
+async def _capture_model_process_bg() -> None:
+    capture_model.fov_deg = float(depth_pipeline.config.get("fov_deg", 70.0) or 70.0)
+
+    def _progress(p: dict) -> None:
+        _sse_publish("capture_model", {"stage": "processing", **p, "status": capture_model.status()})
+
+    try:
+        report = await asyncio.to_thread(capture_model.process, _progress)
+        _sse_publish("capture_model", {"stage": "done", "status": capture_model.status()})
+        _maybe_persist_dynamic(force=True)
+        _persist_dense_mesh(force=True)
+        _sse_publish("model", _model3d_payload())
+        return report
+    except Exception as exc:
+        capture_model.last_error = f"{type(exc).__name__}: {exc}"
+        _sse_publish("capture_model", {"stage": "error", "status": capture_model.status()})
+        return None
+
+
+@app.post("/api/capture-model/start")
+def api_capture_model_start(req: CaptureModelStartRequest | None = None) -> dict:
+    """Inicia a gravacao livre: a partir daqui, so voar; o pipeline coleta sozinho."""
+    if capture_model.processing:
+        raise HTTPException(status_code=409, detail="Processamento em andamento; aguarde o relatorio.")
+    if req and req.config:
+        capture_model.cfg.merge(req.config)
+    capture_model.fov_deg = float(depth_pipeline.config.get("fov_deg", 70.0) or 70.0)
+    controller.set_mapping_active(True)
+    wifi_soop.mapping_active = True
+    st = capture_model.start_recording()
+    _sse_publish("capture_model", {"stage": "recording", "status": st})
+    return {"ok": True, "capture_model": st}
+
+
+@app.post("/api/capture-model/stop")
+async def api_capture_model_stop(req: CaptureModelStopRequest | None = None) -> dict:
+    """Para a gravacao e modela em background (status/SSE acompanham o progresso)."""
+    global _capture_task
+    st = capture_model.stop_recording()
+    controller.set_mapping_active(False)
+    wifi_soop.mapping_active = False
+    _sse_publish("capture_model", {"stage": "stopped", "status": st})
+    if req is None or req.process:
+        if _capture_task is None or _capture_task.done():
+            _capture_task = asyncio.create_task(_capture_model_process_bg())
+        st = capture_model.status()
+    return {"ok": True, "capture_model": st}
+
+
+@app.get("/api/capture-model/status")
+def api_capture_model_status() -> dict:
+    return {"ok": True, "capture_model": capture_model.status(),
+            "cloud_total": len(controller.slam.cloud), "mesh_rev": _current_mesh_rev(),
+            "anchors_total": len(controller.anchors.anchors)}
+
+
 @app.get("/api/depth/config")
 def api_depth_config_get() -> dict:
     return {"ok": True, **depth_pipeline.status(), "pair_matcher": pair_matcher.status()}
@@ -1456,6 +1613,7 @@ async def on_startup() -> None:
     _main_loop = asyncio.get_running_loop()
     asyncio.create_task(_status_ticker())
     asyncio.create_task(_depth_ticker())
+    asyncio.create_task(_capture_model_ticker())
     asyncio.create_task(_follow_ticker())
     asyncio.create_task(_follow_yolo_worker())
     asyncio.create_task(_c3_serial_supervisor())

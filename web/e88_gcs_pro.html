@@ -690,6 +690,8 @@
           <button id="btnMapSweep" class="primary" title="Gira em passos de graus e grava fingerprint/âncoras Wi-Fi">Mapear (girar em graus)</button>
           <button id="btnMapPairs" class="ok" title="Por passo: captura 1 → desloca à direita (cm) → captura 2 → disparidade/baseline EKF+fluxo → âncoras → gira">Mapear em pares (passo + direita)</button>
           <button id="btnMapPairsStop" class="warn">Parar pares</button>
+          <button id="btnCaptureModelStart" class="primary" title="Voo livre: inicia a gravação (frames nítidos + pose EKF). Depois é só voar e parar para modelar">● Gravar voo → modelar</button>
+          <button id="btnCaptureModelStop" class="warn" title="Para a gravação e modela com monocular ancorado: profundidade por keyframe corrigida pela similaridade (ORB+triangulação) → nuvem/faces/âncoras + rota estimada">■ Parar e modelar</button>
           <button id="btnRecognize" class="ok" title="Varredura em graus + sensores + fingerprint Wi-Fi + CNN visual p/ localizar em cena conhecida">Reconhecer cenário</button>
           <button id="btnHoldMap" class="primary" title="Paira (hold), gira em graus, grava fingerprint e encontra/estima âncoras">Hold: mapear + âncoras</button>
           <button id="btnHoldStop" class="warn">Parar hold</button>
@@ -699,6 +701,7 @@
           <button id="btnPlaceRecognize" class="ok" title="Compara o embedding do frame atual com a galeria da cena (cosseno) e soma a pose ao Kalman">Reconhecer por imagem</button>
         </div>
         <div id="mapNavInfo" class="kv" style="margin-top:4px"><div class="k">Reconhecimento / Hold</div><div class="v">aguardando</div></div>
+        <div id="captureModelInfo" class="kv" style="margin-top:4px"><div class="k">Captura → modela</div><div class="v">parado</div></div>
         <div id="placeInfo" class="kv" style="margin-top:4px"><div class="k">Localidade (CNN · cosseno)</div><div class="v">galeria vazia</div></div>
       </div>
     </aside>
@@ -3071,6 +3074,30 @@
       if (r.ok && r.data.pair_mapping) { state.pairMapping = r.data.pair_mapping; updateMapNavInfo(); }
     };
     if ($('btnMapPairsStop')) $('btnMapPairsStop').onclick = async () => cmdLog(await postApi('/api/mapping/pairs/stop'), 'Parar mapeamento em pares');
+    const updateCaptureModelInfo = (cm) => {
+      const el = $('captureModelInfo'); if (!el || !cm) return;
+      const rep = cm.report;
+      let txt = cm.processing ? 'modelando…' : (cm.recording ? `gravando · ${cm.frames_collected} frames` : 'parado');
+      if (rep) txt = `${rep.keyframes} keyframes · ${rep.totals.anchored} ancorados · ${rep.totals.cloud_added} pts · ${rep.totals.faces_added} faces · ${rep.totals.anchors_fixed} âncoras (${rep.duration_s}s)`;
+      el.innerHTML = `<div class="k">Captura → modela</div><div class="v">${txt}</div>`;
+    };
+    const pollCaptureModel = async () => {
+      let cm = null;
+      try { const r = await fetch(`${apiBase()}/api/capture-model/status`); if (r.ok) cm = (await r.json()).capture_model; } catch {}
+      updateCaptureModelInfo(cm);
+      if (cm && (cm.recording || cm.processing)) setTimeout(pollCaptureModel, 2000);
+      else if (cm?.report) { log(`Modelo entregue: ${cm.report.keyframes} keyframes, rota com ${cm.report.route_estimated.length} poses, ${cm.report.totals.cloud_added} pontos, ${cm.report.totals.faces_added} faces, ${cm.report.totals.anchors_fixed} âncoras`, 'OK'); refreshMapData?.(); }
+    };
+    if ($('btnCaptureModelStart')) $('btnCaptureModelStart').onclick = async () => {
+      const r = await postApi('/api/capture-model/start', {});
+      cmdLog(r, 'Gravar voo (captura→modela): voe livre e depois “Parar e modelar”');
+      if (r.ok) { updateCaptureModelInfo(r.data.capture_model); setTimeout(pollCaptureModel, 2000); }
+    };
+    if ($('btnCaptureModelStop')) $('btnCaptureModelStop').onclick = async () => {
+      const r = await postApi('/api/capture-model/stop', { process: true });
+      cmdLog(r, 'Parar e modelar (processando em background)');
+      if (r.ok) { updateCaptureModelInfo(r.data.capture_model); setTimeout(pollCaptureModel, 2000); }
+    };
     if ($('btnPlaceCapture')) $('btnPlaceCapture').onclick = async () => {
       const r = await postApi('/api/place/capture', {});
       if (r.ok) { log(`Snapshot do local salvo (embedding CNN): ${r.data.entry.id}`, 'INFO'); if (r.data.summary) { state.placeSummary = r.data.summary; updatePlaceInfo(r.data.summary, null); } }

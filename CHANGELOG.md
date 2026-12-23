@@ -1,5 +1,14 @@
 # Changelog — E88 GCS Pro
 
+## 0.9.53 (2026-12-23) — Captura → processa → modela monocular ancorado (voo livre, 1 botão)
+
+Reversão fácil: tag `v0.9.52-base` (= estado anterior) salva antes desta mudança.
+
+- Novo pipeline `capture_model.py` **monocular ancorado** (sem par pseudo-estéreo): gravação livre coleta frames do slot de vídeo já com pose EKF; seleção rejeita borrados (Laplaciano), parados e duplicados por similaridade ORB; profundidade monocular por keyframe (image-to-depth + escala pelo piso automático) e **correção da nuvem ancorando pela similaridade entre frames** — matches ORB triangulados com as poses (`depth_sources._triangulate`) geram a razão de escala mediana ao longo dos raios e a translação mediana, aplicados aos pontos e à pose ancorada (cadeia multi-vista; pontos no mesmo voxel são fundidos na ingestão existente).
+- Endpoints `POST /api/capture-model/start|stop`, `GET /api/capture-model/status` (stop processa em background, progresso via SSE `capture_model`); durante a gravação o ticker de profundidade ao vivo é suspenso para não duplicar a nuvem.
+- UI: botões "● Gravar voo → modelar" / "■ Parar e modelar" com resumo (keyframes, ancorados, pontos, faces, âncoras, duração) na janela de mapeamento.
+- Testes: `tests/test_capture_model.py` (nitidez/seleção, escala+translação da ancoragem em geometria sintética, coleta) e `tests/test_capture_model_api.py` (start→stop→relatório ponta a ponta).
+
 ## 0.9.28 (2026-12-22)
 
 - Prioridade automatica de conexao: sem C3 -> UDP direto da base; C3 conectado + S3 ausente + rede salva -> bridge C3; C3 com S3 relay -> comandos UDP da base, telemetria via S3.
