@@ -291,12 +291,6 @@
     <span id="linkPill" class="pill err">NO LINK</span>
     <span id="armPill" class="pill">DISARMED</span>
     <span id="modePill" class="pill">IDLE</span>
-    <input id="wsUrl" style="width:190px" value="" placeholder="ws://host:8080/ws/telemetry" />
-    <input id="apiUrl" style="width:140px" value="" placeholder="http://host:8080" />
-    <input id="udpPort" type="number" style="width:72px" value="8888" title="Porta UDP do drone" />
-    <button id="btnUdpBind">UDP Bind</button>
-    <button id="btnConnect" class="primary">Conectar</button>
-    <button id="btnDisconnect">Desconectar</button>
     <button id="btnArm" class="ok">ARM</button>
     <button id="btnDisarm" class="err">DISARM</button>
     <button id="btnOpenE88Remote" class="primary" title="Abre o Controle E88 simulado (controle na tela, teclado e gamepad)">🎮 Controle E88</button>
@@ -717,14 +711,10 @@
     import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 
     const $ = id => document.getElementById(id);
-    const apiBase = () => $('apiUrl').value.replace(/\/$/, '');
-    // Acesso remoto: localhost padrão só funciona na própria 183. Deriva do host da página.
-    (function initRemoteDefaults() {
-      const host = window.location.hostname || 'localhost';
-      const apiEl = $('apiUrl'), wsEl = $('wsUrl');
-      if (apiEl && (!apiEl.value || apiEl.value.includes('localhost'))) apiEl.value = `http://${host}:8080`;
-      if (wsEl && (!wsEl.value || wsEl.value.includes('localhost'))) wsEl.value = `ws://${host}:8080/ws/telemetry`;
-    })();
+    // API/WS derivados do host da página (sem campos de URL no topo).
+    const pageHost = () => window.location.hostname || 'localhost';
+    const apiBase = () => `http://${pageHost()}:8080`;
+    const wsBase = () => `ws://${pageHost()}:8080/ws/telemetry`;
     const log = (msg, lvl = 'INFO') => {
       const el = $('consoleLog');
       const d = new Date().toTimeString().slice(0, 12);
@@ -2726,15 +2716,7 @@
       };
       if (!_povImg0.getAttribute('src')) povCamUseMjpeg();
     }
-    // WS & UDP bind
-    $('btnUdpBind').onclick = async () => {
-      const port = parseInt($('udpPort').value, 10) || 8888;
-      const r = await postApi('/api/udp/configure', { host: '0.0.0.0', port });
-      if (r.ok) {
-        log(`UDP escutando em 0.0.0.0:${port}`);
-        $('povDroneCam').src = `${apiBase()}/stream/drone.mjpg?t=${Date.now()}`;
-      }
-    };
+    // WS auto-conecta ao carregar; o receptor UDP sobe junto com o app (E88_UDP_PORT).
     // Status único para WS e polling HTTP: sem isto o painel só acordava se o
     // operador clicasse Conectar — cliques pareciam mortos (ARM sem resposta visual).
     let lastDroneAddr = null;
@@ -2873,7 +2855,7 @@
       if (state.ws && (state.ws.readyState === WebSocket.OPEN || state.ws.readyState === WebSocket.CONNECTING)) return;
       wsUserClosed = false;
       let ws;
-      try { ws = new WebSocket($('wsUrl').value); } catch (e) { setTimeout(connectWs, 3000); return; }
+      try { ws = new WebSocket(wsBase()); } catch (e) { setTimeout(connectWs, 3000); return; }
       state.ws = ws;
       ws.onopen = () => { $('linkPill').textContent = 'LINK OK'; $('linkPill').className = 'pill ok'; log('WebSocket conectado (telemetria ao vivo).'); };
       ws.onclose = () => {
@@ -2893,8 +2875,6 @@
         applyStatus(msg.status || msg);
       };
     }
-    $('btnConnect').onclick = () => connectWs();
-    $('btnDisconnect').onclick = () => { wsUserClosed = true; if (state.ws) state.ws.close(); };
     connectWs(); // auto-conecta: painel já nasce recebendo telemetria
     // ===== SSE: backend empurra status, modelo 3D, mapa, Wi-Fi, reconhecimento/hold (sem polling) =====
     let sse = null, sseConnected = false;
@@ -3448,9 +3428,9 @@
       else if (actId === 'arm_on') postApi('/api/arm', { arm: true });
       else if (actId === 'disarm_off') postApi('/api/arm', { arm: false });
       else if (actId === 'arm_toggle') postApi('/api/arm', { arm: $('armPill')?.textContent !== 'ARMED' });
-      else if (actId === 'drone_pair') postApi('/api/drone/pair', { port: Number($('udpPort')?.value || 8888) });
-      else if (actId === 'drone_connect') { if ($('btnConnect')) $('btnConnect').click(); }
-      else if (actId === 'drone_disconnect') { if ($('btnDisconnect')) $('btnDisconnect').click(); }
+      else if (actId === 'drone_pair') postApi('/api/drone/pair', { port: 8888 });
+      else if (actId === 'drone_connect') { connectWs(); }
+      else if (actId === 'drone_disconnect') { wsUserClosed = true; if (state.ws) state.ws.close(); }
       else if (actId === 'takeoff_hover') postApi('/api/takeoff', { alt_m: 1.5 });
       else if (actId === 'hover_now') postApi('/api/hover', {});
       else if (actId === 'land_now') postApi('/api/land', {});
