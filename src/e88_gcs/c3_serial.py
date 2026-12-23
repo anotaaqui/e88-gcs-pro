@@ -21,6 +21,50 @@ except Exception:  # pragma: no cover
     list_ports = None
 
 
+def detect_c3_port(ports: list[dict[str, str]] | None = None, preferred: str | None = None) -> str | None:
+    """Detecta automaticamente a porta serial do ESP32-C3 (nao depende de ser COM6).
+    Prioridade: VID Espressif 303A -> descricao USB Serial/JTAG/CH340/CP210x -> porta
+    preferida salva -> unica porta serial nao-Bluetooth."""
+    plist = Esp32C3SerialBridge.available_ports() if ports is None else list(ports)
+
+    def low(v) -> str:
+        return str(v or "").lower()
+
+    def is_bluetooth(p: dict) -> bool:
+        t = low(p.get("description")) + " " + low(p.get("hwid"))
+        return ("bluetooth" in t) or ("bthenum" in t)
+
+    serials = [p for p in plist if not is_bluetooth(p)]
+    # 1) USB nativo do ESP32-C3 (USB Serial/JTAG): VID 303A
+    for p in serials:
+        hw = low(p.get("hwid"))
+        if "303a" in hw:
+            return str(p.get("device"))
+    # 2) pontes USB-serial comuns / descricoes
+    hints = ("usb jtag", "usb serial", "serial usb", "esp32", "ch340", "cp210", "usb-serial",
+             "silicon labs", "usb vid")
+    hinted = []
+    for p in serials:
+        t = low(p.get("description")) + " " + low(p.get("hwid"))
+        if any(h in t for h in hints):
+            hinted.append(p)
+    if len(hinted) == 1:
+        return str(hinted[0].get("device"))
+    if hinted:
+        # se houver mais de um, prefere o que nao e Bluetooth/legado
+        return str(hinted[0].get("device"))
+    # 3) porta preferida/salva (ex.: COM6) se ainda existir
+    want = str(preferred or "").strip().upper()
+    if want:
+        for p in serials:
+            if str(p.get("device", "")).upper() == want:
+                return str(p.get("device"))
+    # 4) unica porta serial disponivel
+    if len(serials) == 1:
+        return str(serials[0].get("device"))
+    return None
+
+
 class Esp32C3SerialBridge:
     """Manages a real USB-CDC/UART serial connection to the ESP32-C3 base relay."""
 
@@ -57,6 +101,50 @@ class Esp32C3SerialBridge:
                 "hwid": str(p.hwid or ""),
             })
         return out
+
+    @staticmethod
+    def auto_detect_port(preferred: str | None = None) -> str | None:
+        return detect_c3_port(Esp32C3SerialBridge.available_ports(), preferred=preferred)
+
+    @staticmethod
+    def reset_usb_jtag(port: str, baudrate: int = 115200) -> bool:
+        """Reset USB-JTAG-Serial (sequencia do esptool) para destravar o C3 sem replug
+        fisico quando a USB CDC dele para de responder."""
+        if serial is None:
+            return False
+        try:
+            s = serial.Serial(port=port, baudrate=int(baudrate), timeout=0.05, write_timeout=0.05)
+        except Exception:
+            return False
+        try:
+            def setrts(v: bool) -> None:
+                s.rts = v
+                try:
+                    s.dtr = s.dtr  # workaround usbser.sys: propaga o RTS
+                except Exception:
+                    pass
+
+            setrts(False)
+            s.dtr = False
+            time.sleep(0.1)
+            s.dtr = True
+            setrts(False)
+            time.sleep(0.1)
+            setrts(True)
+            s.dtr = False
+            setrts(True)
+            time.sleep(0.1)
+            s.dtr = False
+            setrts(False)
+            time.sleep(0.2)
+            return True
+        except Exception:
+            return False
+        finally:
+            try:
+                s.close()
+            except Exception:
+                pass
 
     def _open_locked(self) -> Any:
         ser = serial.Serial(

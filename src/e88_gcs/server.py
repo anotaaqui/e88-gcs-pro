@@ -174,6 +174,7 @@ topology = TopologyBridgeManager()
 
 _c3_bridge_status: dict[str, Any] = {}
 _c3_bridge_wifi: list[dict[str, Any]] = []
+_c3_manual_disconnect: bool = False
 
 
 def _on_c3_serial_packet(pkt: dict[str, Any]) -> None:
@@ -321,13 +322,13 @@ try:
             controller.set_mode(FlightMode.FREE)
 except Exception:
     pass
-# Auto-conecta a serial do C3 no boot (se o C3 estiver na COM6 e houver bridge salvo),
-# senao o link nativo cairia para UDP e a base no Wi-Fi local nao alcancaria o drone.
+# Auto-conecta a serial do C3 no boot detectando a porta pelo VID/descricao (nao fixa COM6).
 try:
-    _saved_c3 = db.get_kv("c3_bridge_config")
-    if isinstance(_saved_c3, dict) and _saved_c3.get("ssid"):
-        if any(str(p.get("device", "")).upper() == "COM6" for p in c3_serial.available_ports()):
-            c3_serial.connect("COM6", 115200)
+    _pref_c3 = db.get_kv("c3_serial_port") or "COM6"
+    _auto_c3 = Esp32C3SerialBridge.auto_detect_port(preferred=str(_pref_c3))
+    if _auto_c3:
+        c3_serial.connect(_auto_c3, 115200)
+        db.set_kv("c3_serial_port", _auto_c3)
 except Exception:
     pass
 
@@ -1438,6 +1439,7 @@ async def on_startup() -> None:
     asyncio.create_task(_depth_ticker())
     asyncio.create_task(_follow_ticker())
     asyncio.create_task(_follow_yolo_worker())
+    asyncio.create_task(_c3_serial_supervisor())
     host = os.getenv("E88_UDP_HOST", "0.0.0.0")
     port = int(os.getenv("E88_UDP_PORT", "8888"))
     await udp_receiver.start(host=host, port=port)
@@ -1734,10 +1736,15 @@ def api_e88_ligar() -> dict:
     """Botao unico 'LIGAR / PAREAR': com C3 presente e bridge saudavel usa o bridge C3
     (base fica na rede local); sem C3 usa UDP direto (base no Wi-Fi do drone). Arma/FREE,
     calibra giro (0x80) -> destrava helice (0x40) e inicia o video RTSP do perfil."""
-    # 1) serial do C3 (auto, com reconexao automatica no c3_serial)
+    global _c3_manual_disconnect
+    _c3_manual_disconnect = False
+    # 1) serial do C3 (auto: detecta a porta pelo VID/descricao, com reconexao automatica)
     if not c3_serial.connected:
         try:
-            c3_serial.connect("COM6", 115200)
+            _pref = str(db.get_kv("c3_serial_port") or "COM6")
+            _port = Esp32C3SerialBridge.auto_detect_port(preferred=_pref) or _pref
+            if c3_serial.connect(_port, 115200).get("ok"):
+                db.set_kv("c3_serial_port", _port)
         except Exception:
             pass
     time.sleep(0.3)
@@ -3114,8 +3121,10 @@ def _flush_c3_outbox_serial() -> int:
 
 @app.get("/api/c3/serial/ports")
 def api_c3_serial_ports() -> dict:
-    return {"ok": True, "ports": Esp32C3SerialBridge.available_ports(), "status": c3_serial.status(),
-            "bridge": dict(_c3_bridge_status)}
+    ports = Esp32C3SerialBridge.available_ports()
+    pref = str(db.get_kv("c3_serial_port") or "COM6")
+    return {"ok": True, "ports": ports, "auto_port": Esp32C3SerialBridge.auto_detect_port(preferred=pref),
+            "status": c3_serial.status(), "bridge": dict(_c3_bridge_status)}
 
 
 class C3BridgeConfigRequest(BaseModel):
@@ -3221,15 +3230,93 @@ def _apply_auto_transport() -> None:
     except Exception:
         pass
 
+async def _c3_serial_supervisor() -> None:
+    """Mantem a serial do C3 conectada sozinha: a cada 2s procura o C3 (VID/descricao)
+    e conecta, mesmo que a porta COM mude apos reboot/replug ou o app suba antes do USB.
+    Se o C3 ficar mudo (sem status por >12s), faz reset USB-JTAG e reconecta."""
+    conn_ts = 0.0
+    conn_port: str | None = None
+    rx_mark = -1
+    rx_seen_ts = 0.0
+    while True:
+        await asyncio.sleep(2.0)
+        try:
+            if _c3_manual_disconnect:
+                conn_ts = 0.0
+                continue
+            if c3_serial.connected:
+                st = c3_serial.status() or {}
+                now_t = time.time()
+                port_now = str(st.get("port") or "")
+                rx_now = int(st.get("rx_count") or 0)
+                if conn_ts <= 0.0 or port_now != conn_port or rx_now != rx_mark:
+                    if conn_ts <= 0.0 or port_now != conn_port:
+                        conn_ts = now_t
+                        conn_port = port_now
+                    if rx_now != rx_mark:
+                        rx_mark = rx_now
+                        rx_seen_ts = now_t
+                    if rx_seen_ts <= 0.0:
+                        rx_seen_ts = now_t
+                # firmware emite bridge_status a cada 5-8s (mesmo em init/connecting)
+                if now_t - rx_seen_ts > 12.0:
+                    port = port_now
+                    c3_serial.disconnect()
+                    if port:
+                        Esp32C3SerialBridge.reset_usb_jtag(port, 115200)
+                    conn_ts = 0.0
+                    rx_seen_ts = 0.0
+                    rx_mark = -1
+                continue
+            conn_ts = 0.0
+            pref = str(db.get_kv("c3_serial_port") or "COM6")
+            port = Esp32C3SerialBridge.auto_detect_port(preferred=pref)
+            if not port:
+                continue
+            res = c3_serial.connect(port, 115200)
+            if res.get("ok"):
+                db.set_kv("c3_serial_port", port)
+                topology.mark_link("base_to_c3", True, f"usb:{port}@{115200}")
+                conn_ts = time.time()
+                conn_port = port
+                st = c3_serial.status() or {}
+                rx_mark = int(st.get("rx_count") or 0)
+                rx_seen_ts = conn_ts
+                try:
+                    _maybe_autoconfig_c3_bridge()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+
 @app.post("/api/c3/serial/connect")
 def api_c3_serial_connect(req: C3SerialConnectRequest) -> dict:
-    res = c3_serial.connect(req.port, req.baudrate)
+    global _c3_manual_disconnect
+    _c3_manual_disconnect = False
+    port = req.port
+    try:
+        known = {str(p.get("device", "")).upper() for p in c3_serial.available_ports()}
+        if not port or str(port).upper() not in known:
+            auto = Esp32C3SerialBridge.auto_detect_port(preferred=port)
+            if auto:
+                port = auto
+    except Exception:
+        pass
+    res = c3_serial.connect(port, req.baudrate)
+    if res.get("ok"):
+        try:
+            db.set_kv("c3_serial_port", port)
+        except Exception:
+            pass
     flushed = _flush_c3_outbox_serial() if res.get("ok") else 0
-    topology.mark_link("base_to_c3", bool(res.get("ok")), f"usb:{req.port}@{req.baudrate}")
+    topology.mark_link("base_to_c3", bool(res.get("ok")), f"usb:{port}@{req.baudrate}")
     return {**res, "flushed_outbox": flushed, "status": c3_serial.status()}
 
 @app.post("/api/c3/serial/disconnect")
 def api_c3_serial_disconnect() -> dict:
+    global _c3_manual_disconnect
+    _c3_manual_disconnect = True
     c3_serial.disconnect()
     topology.mark_link("base_to_c3", False, "usb_disconnected")
     return {"ok": True, "status": c3_serial.status()}

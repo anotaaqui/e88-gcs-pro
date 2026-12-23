@@ -1503,6 +1503,7 @@
       try {
         const r = await fetch(`${apiBase()}/api/c3/serial/ports`); const d = await r.json();
         if ((d.status || {}).connected) return { ok: true, port: (d.status || {}).port };
+        if (d.auto_port && $('e88C3Port')) $('e88C3Port').value = d.auto_port;
       } catch {}
       return { ok: false, port, error: (st.data && (st.data.detail || st.data.error)) || st.status };
     }
