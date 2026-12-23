@@ -175,6 +175,8 @@ topology = TopologyBridgeManager()
 _c3_bridge_status: dict[str, Any] = {}
 _c3_bridge_wifi: list[dict[str, Any]] = []
 _c3_manual_disconnect: bool = False
+_c3_probe: dict[str, Any] = {"active": False, "done": False, "started_ts": 0.0, "host": None,
+                            "results": {}, "error": None, "total_ms": None}
 
 
 def _on_c3_serial_packet(pkt: dict[str, Any]) -> None:
@@ -183,7 +185,24 @@ def _on_c3_serial_packet(pkt: dict[str, Any]) -> None:
     typ = norm.get("type")
     payload = norm.get("payload") or {}
     topology.mark_link("base_to_c3", True, f"serial_rx:{typ}")
-    if typ == "bridge_wifi_list" and isinstance(payload, dict):
+    if typ == "net_probe" and isinstance(payload, dict):
+        ev = str(payload.get("event") or "")
+        if ev == "start":
+            _c3_probe.update({"active": True, "done": False, "started_ts": time.time(),
+                              "host": payload.get("host"), "results": {}, "error": None, "total_ms": None})
+        elif ev == "port":
+            try:
+                _c3_probe["results"][str(payload.get("port"))] = {
+                    "port": payload.get("port"), "open": bool(payload.get("open")),
+                    "ms": payload.get("ms"), "detail": str(payload.get("detail") or "")[:400],
+                    "ts": time.time(),
+                }
+            except Exception:
+                pass
+        elif ev == "done":
+            _c3_probe.update({"active": False, "done": True, "error": payload.get("error"),
+                              "total_ms": payload.get("ms")})
+    elif typ == "bridge_wifi_list" and isinstance(payload, dict):
         _c3_bridge_wifi = list(payload.get("networks") or [])
     elif typ == "bridge_status" and isinstance(payload, dict):
         _c3_bridge_status = dict(payload)
@@ -3169,6 +3188,25 @@ def api_c3_bridge_config(req: C3BridgeConfigRequest) -> dict:
     except Exception:
         pass
     return {"ok": bool(sent), "sent": bool(sent), "packet": pkt, "bridge": dict(_c3_bridge_status)}
+
+
+@app.post("/api/c3/probe/start")
+def api_c3_probe_start() -> dict:
+    """Sonda a rede do drone pelo C3 (nao-bloqueante no firmware): scan TCP + banners/FTP/HTTP."""
+    if not c3_serial.connected:
+        raise HTTPException(status_code=409, detail="c3_serial_not_connected")
+    _c3_probe.update({"active": True, "done": False, "started_ts": time.time(),
+                      "host": None, "results": {}, "error": None, "total_ms": None})
+    sent = c3_serial.send_packet({"type": "net_probe"})
+    if not sent:
+        _c3_probe.update({"active": False, "done": True, "error": "send_failed"})
+    return {"ok": bool(sent), "sent": bool(sent), "probe": dict(_c3_probe)}
+
+
+@app.get("/api/c3/probe/status")
+def api_c3_probe_status() -> dict:
+    return {"ok": True, "probe": dict(_c3_probe), "serial": c3_serial.status(),
+            "bridge": dict(_c3_bridge_status)}
 
 
 _last_bridge_autocfg = 0.0

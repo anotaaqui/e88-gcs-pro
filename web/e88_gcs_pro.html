@@ -1685,6 +1685,41 @@
         await e88LoadLinkStatus();
         await e88LoadBridgeStatus();
       };
+      let e88ProbeTimer = null;
+      const e88RenderProbe = (pr) => {
+        const box = $('e88ProbeStatus'); if (!box) return;
+        const v = box.querySelector('.v'); if (!v) return;
+        box.style.display = '';
+        const res = (pr && pr.results) || {};
+        const ports = Object.values(res).sort((x, y) => Number(x.port) - Number(y.port));
+        const lines = ports.map(r => `${r.port} ${r.open ? 'OPEN' : 'fechada'}${r.ms != null ? ' · ' + r.ms + 'ms' : ''}${r.detail ? ' · ' + String(r.detail).slice(0, 180) : ''}`);
+        let txt = pr && pr.active ? 'sondando...' : (pr && pr.done ? 'concluído' : '—');
+        if (pr && pr.host) txt += ` · ${pr.host}`;
+        if (pr && pr.error) txt += ` · erro: ${pr.error}`;
+        if (lines.length) txt += '\n' + lines.join('\n');
+        v.textContent = txt;
+        v.style.whiteSpace = 'pre-line';
+      };
+      if ($('e88ProbeBtn')) $('e88ProbeBtn').onclick = async () => {
+        const conn = await e88EnsureC3Serial();
+        if (!conn.ok) { e88SetSend('C3 serial: ' + (conn.error || 'falha')); return; }
+        const r = await postApi('/api/c3/probe/start', {});
+        if (!r.ok) { e88SetSend('Sonda C3: falha ao iniciar'); return; }
+        e88SetSend('Sondando a rede do drone pelo C3...');
+        e88RenderProbe(r.data && r.data.probe);
+        if (e88ProbeTimer) clearInterval(e88ProbeTimer);
+        let tries = 0;
+        e88ProbeTimer = setInterval(async () => {
+          tries++;
+          try {
+            const resp = await fetch(`${apiBase()}/api/c3/probe/status`);
+            if (!resp.ok) return;
+            const d = await resp.json();
+            e88RenderProbe(d.probe);
+            if (!d.probe || !d.probe.active || tries > 60) { clearInterval(e88ProbeTimer); e88ProbeTimer = null; }
+          } catch {}
+        }, 800);
+      };
       if ($('e88BridgeTest')) $('e88BridgeTest').onclick = async () => {
         const conn = await e88EnsureC3Serial();
         if (!conn.ok) { e88SetSend('C3 serial: ' + (conn.error || 'falha')); return; }
@@ -4343,8 +4378,10 @@
         <div class="grid2">
           <button id="e88BridgeApply" class="primary" title="Conecta a serial do C3, entra no Wi-Fi escolhido e liga o link E88 pelo bridge C3">Conectar</button>
           <button id="e88BridgeTest" title="Liga/desliga a função telemetry_test do firmware do C3 (somente teste)">Teste telemetria C3: OFF</button>
+          <button id="e88ProbeBtn" title="Sonda a rede do drone pelo C3 (portas TCP, banners, FTP/HTTP) sem atrapalhar o voo">Sondar rede do drone (C3)</button>
         </div>
         <div id="e88BridgeStatus" class="kv"><div class="k">Bridge C3</div><div class="v">serial desconectada</div></div>
+        <div id="e88ProbeStatus" class="kv" style="display:none"><div class="k">Sonda C3</div><div class="v">—</div></div>
         <div class="panel-title" style="margin-top:6px">Extras do controle</div>
         <div class="e88-mini-row">
           <button id="e88QuickHover" title="Pairar">Pairar</button>
