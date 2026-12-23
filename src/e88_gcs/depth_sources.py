@@ -24,6 +24,12 @@ import numpy as np
 DEFAULTS: dict = {
     "source": "model",                     # model (monocular, padrão) | binocular (beta) | orb | off
     "fov_deg": 70.0,                       # FOV horizontal (graus) da câmera usada na nuvem
+    # Inclinacao da camera em relacao ao corpo do drone (a camera NAO e fixa):
+    # pitch + = olhando para cima, - = olhando para baixo; roll/yaw analogos (graus).
+    # Somada a atitude (roll/pitch/yaw) do EKF/IMU em camera_pose().
+    "camera_pitch_deg": 0.0,
+    "camera_roll_deg": 0.0,
+    "camera_yaw_deg": 0.0,
     "min_depth_m": 0.4,
     "max_depth_m": 50.0,
     "orb_features": 800,
@@ -60,8 +66,26 @@ def intrinsics(w: int, h: int, fov_deg: float) -> dict:
     return {"fx": f, "fy": f, "cx": w / 2.0, "cy": h / 2.0, "w": w, "h": h}
 
 
-def camera_pose(pose: dict, w: int, h: int, fov_deg: float) -> dict:
-    """Pose da câmera no mundo ENU (x=L, y=N, z=U): centro C, Rcw (mundo->câmera) e K."""
+def _rot_vec(v: np.ndarray, axis: np.ndarray, angle: float) -> np.ndarray:
+    """Rodrigues: rotaciona o vetor v em torno de axis (unitario) por angle (rad)."""
+    axis = np.asarray(axis, float)
+    n = float(np.linalg.norm(axis))
+    if n < 1e-12 or abs(angle) < 1e-12:
+        return np.asarray(v, float).copy()
+    axis = axis / n
+    v = np.asarray(v, float)
+    ca, sa = math.cos(angle), math.sin(angle)
+    return v * ca + np.cross(axis, v) * sa + axis * float(np.dot(axis, v)) * (1.0 - ca)
+
+
+def camera_pose(pose: dict, w: int, h: int, fov_deg: float, *,
+                cam_pitch_deg: float = 0.0, cam_roll_deg: float = 0.0,
+                cam_yaw_deg: float = 0.0) -> dict:
+    """Pose da câmera no mundo ENU (x=L, y=N, z=U): centro C, Rcw (mundo->câmera) e K.
+
+    A câmera tem angulo proprio em relacao ao corpo (cam_pitch_deg/roll/yaw):
+    o ângulo muda muito a projeção no chão e a escala métrica (monocular/âncoras).
+    A atitude do corpo (yaw/pitch/roll do EKF/IMU) é composta com o mount da câmera."""
     yaw = math.radians(float(pose.get("yaw_deg", 0.0) or 0.0))
     pitch = math.radians(float(pose.get("pitch_deg", 0.0) or 0.0))
     roll = math.radians(float(pose.get("roll_deg", 0.0) or 0.0))
@@ -74,7 +98,27 @@ def camera_pose(pose: dict, w: int, h: int, fov_deg: float) -> dict:
     cr, sr = math.cos(roll), math.sin(roll)
     right_r = right * cr + down * sr
     down_r = down * cr - right * sr
-    Rcw = np.stack([right_r, down_r, fwd], axis=0)         # linhas: eixos da câmera no mundo
+    B = np.stack([right_r, down_r, fwd], axis=0)           # eixos do CORPO no mundo (linhas)
+    # Mount da câmera no frame do corpo: eixos da câmera em coords do corpo (linhas).
+    rc = np.array([1.0, 0.0, 0.0])
+    dc = np.array([0.0, 1.0, 0.0])
+    fc = np.array([0.0, 0.0, 1.0])
+    mp = math.radians(float(cam_pitch_deg or 0.0))
+    if abs(mp) > 1e-9:
+        # pitch + = camera olha para cima (-y do corpo)
+        dc = _rot_vec(dc, rc, mp)
+        fc = _rot_vec(fc, rc, mp)
+    my = math.radians(float(cam_yaw_deg or 0.0))
+    if abs(my) > 1e-9:
+        # yaw + = camera olha para a direita (+x do corpo)
+        rc = _rot_vec(rc, dc, my)
+        fc = _rot_vec(fc, dc, my)
+    mr = math.radians(float(cam_roll_deg or 0.0))
+    if abs(mr) > 1e-9:
+        rc = _rot_vec(rc, fc, mr)
+        dc = _rot_vec(dc, fc, mr)
+    R_mount = np.stack([rc, dc, fc], axis=0)
+    Rcw = R_mount @ B                                       # linhas: eixos da camera no mundo
     C = np.array([float(pose.get("east_m", 0.0) or 0.0),
                   float(pose.get("north_m", 0.0) or 0.0),
                   float(pose.get("alt_m", 0.0) or 0.0)], dtype=np.float64)
@@ -134,6 +178,15 @@ class DepthPipeline:
         self.last_result: dict | None = None
         self.last_error: str | None = None
 
+    def _camera(self, pose: dict, w: int, h: int) -> dict:
+        c = self.config
+        return camera_pose(
+            pose, w, h, float(c["fov_deg"]),
+            cam_pitch_deg=float(c.get("camera_pitch_deg", 0.0) or 0.0),
+            cam_roll_deg=float(c.get("camera_roll_deg", 0.0) or 0.0),
+            cam_yaw_deg=float(c.get("camera_yaw_deg", 0.0) or 0.0),
+        )
+
     # ---------- configuração / status ----------
     def configure(self, patch: dict | None) -> dict:
         patch = patch or {}
@@ -143,6 +196,11 @@ class DepthPipeline:
                 c["source"] = str(patch["source"]).lower()
             if "fov_deg" in patch and patch["fov_deg"] is not None:
                 c["fov_deg"] = round(max(20.0, min(140.0, float(patch["fov_deg"]))), 1)
+            for key, lo, hi in (("camera_pitch_deg", -90.0, 90.0),
+                                ("camera_roll_deg", -45.0, 45.0),
+                                ("camera_yaw_deg", -90.0, 90.0)):
+                if key in patch and patch[key] is not None:
+                    c[key] = round(max(lo, min(hi, float(patch[key]))), 1)
             if "min_depth_m" in patch and patch["min_depth_m"] is not None:
                 c["min_depth_m"] = round(max(0.1, min(10.0, float(patch["min_depth_m"]))), 2)
             if "max_depth_m" in patch and patch["max_depth_m"] is not None:
@@ -266,7 +324,7 @@ class DepthPipeline:
             self._orb = cv2.ORB_create(nfeatures=int(self.config["orb_features"]))
             self._bf = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True)
         kps, desc = self._orb.detectAndCompute(gray, None)
-        cam = camera_pose(pose, w, h, float(self.config["fov_deg"]))
+        cam = self._camera(pose, w, h)
         if desc is None or len(kps) < 16:
             return {"points": [], "reason": "poucos pontos-chave ORB"}
         if self._prev is None:
@@ -325,7 +383,7 @@ class DepthPipeline:
         K = intrinsics(lw, lh, float(self.config["fov_deg"]))
         fx = K["fx"]
         baseline = float(self.config["binocular_baseline_m"])
-        cam = camera_pose(pose, lw, lh, float(self.config["fov_deg"]))
+        cam = self._camera(pose, lw, lh)
         right_axis = np.array([math.cos(math.radians(float(pose.get("yaw_deg", 0.0) or 0.0))),
                                -math.sin(math.radians(float(pose.get("yaw_deg", 0.0) or 0.0))), 0.0])
         C_left = cam["C"] - right_axis * (baseline / 2.0)   # câmera esquerda do par
@@ -392,7 +450,7 @@ class DepthPipeline:
 
     def _scale_from_floor(self, disp_map: np.ndarray, pose: dict, w: int, h: int) -> tuple[float | None, str]:
         """Fallback legado: escala métrica pelo pixel de piso (altitude + pitch/roll + FOV)."""
-        cam = camera_pose(pose, w, h, float(self.config["fov_deg"]))
+        cam = self._camera(pose, w, h)
         C = cam["C"]; K = cam["K"]
         u_g, v_g = int(w * 0.5), int(h * 0.98)
         ray_cam = _ray_cam(u_g, v_g, K)
@@ -412,7 +470,7 @@ class DepthPipeline:
         depth = scale / (disp + inv_c·scale)  (inv_c=0 => depth = scale/disp, caso clássico).
         """
         h, w = img.shape[:2]
-        cam = camera_pose(pose, w, h, float(self.config["fov_deg"]))
+        cam = self._camera(pose, w, h)
         min_d, max_d = float(self.config["min_depth_m"]), float(self.config["max_depth_m"])
         step = int(self.config["sample_step_px"])
         K = cam["K"]; Rcw = cam["Rcw"]; C = cam["C"]

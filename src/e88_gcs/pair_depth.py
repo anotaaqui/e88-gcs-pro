@@ -50,7 +50,8 @@ def _rot_angle_deg(R: np.ndarray) -> float:
 
 def estimate_baseline(pose1: dict, pose2: dict, b_cmd_m: float, fov_deg: float, w: int, h: int,
                       min_baseline_m: float = 0.015, max_rotation_deg: float = 8.0,
-                      cmd_weight: float = 0.30) -> dict:
+                      cmd_weight: float = 0.30, cam_pitch_deg: float = 0.0,
+                      cam_roll_deg: float = 0.0, cam_yaw_deg: float = 0.0) -> dict:
     """Baseline vetorial entre as duas capturas (frame da câmera 1) com incerteza.
 
     Retorna dict com:
@@ -62,8 +63,10 @@ def estimate_baseline(pose1: dict, pose2: dict, b_cmd_m: float, fov_deg: float, 
            "baseline_cmd_m": round(max(0.0, float(b_cmd_m or 0.0)), 4), "sigma_m": 0.0,
            "t_cam": [0.0, 0.0, 0.0], "rot_deg": 0.0, "source": "none", "direction": 1}
     try:
-        cam1 = camera_pose(pose1, w, h, fov_deg)
-        cam2 = camera_pose(pose2, w, h, fov_deg)
+        cam1 = camera_pose(pose1, w, h, fov_deg, cam_pitch_deg=cam_pitch_deg,
+                           cam_roll_deg=cam_roll_deg, cam_yaw_deg=cam_yaw_deg)
+        cam2 = camera_pose(pose2, w, h, fov_deg, cam_pitch_deg=cam_pitch_deg,
+                           cam_roll_deg=cam_roll_deg, cam_yaw_deg=cam_yaw_deg)
     except Exception as exc:
         out["reason"] = f"pose_invalida: {type(exc).__name__}"
         return out
@@ -123,14 +126,18 @@ def estimate_baseline(pose1: dict, pose2: dict, b_cmd_m: float, fov_deg: float, 
     return out
 
 
-def warp_second_to_first(img2_bgr: np.ndarray, pose1: dict, pose2: dict, fov_deg: float) -> tuple[np.ndarray, dict]:
+def warp_second_to_first(img2_bgr: np.ndarray, pose1: dict, pose2: dict, fov_deg: float,
+                         cam_pitch_deg: float = 0.0, cam_roll_deg: float = 0.0,
+                         cam_yaw_deg: float = 0.0) -> tuple[np.ndarray, dict]:
     """Compensa a rotação relativa entre as capturas: alinha a imagem 2 à orientação da 1.
 
     H (pixel1 -> pixel2) = K · R21 · K⁻¹; warpPerspective com WARP_INVERSE_MAP faz dst(p1)=src(H·p1).
     """
     h, w = img2_bgr.shape[:2]
-    cam1 = camera_pose(pose1, w, h, fov_deg)
-    cam2 = camera_pose(pose2, w, h, fov_deg)
+    cam1 = camera_pose(pose1, w, h, fov_deg, cam_pitch_deg=cam_pitch_deg,
+                       cam_roll_deg=cam_roll_deg, cam_yaw_deg=cam_yaw_deg)
+    cam2 = camera_pose(pose2, w, h, fov_deg, cam_pitch_deg=cam_pitch_deg,
+                       cam_roll_deg=cam_roll_deg, cam_yaw_deg=cam_yaw_deg)
     K = np.array([[cam1["K"]["fx"], 0.0, cam1["K"]["cx"]],
                   [0.0, cam1["K"]["fy"], cam1["K"]["cy"]],
                   [0.0, 0.0, 1.0]], dtype=np.float64)
@@ -290,11 +297,14 @@ class PairStereoMatcher:
 
 def disparity_to_points(disp_result: dict, img1_bgr: np.ndarray, pose1: dict, baseline_m: float,
                         fov_deg: float, step_px: int = 10, min_depth_m: float = 0.4, max_depth_m: float = 25.0,
-                        min_disp: float = 0.5, max_points: int = 30_000) -> tuple[list[dict], dict]:
+                        min_disp: float = 0.5, max_points: int = 30_000,
+                        cam_pitch_deg: float = 0.0, cam_roll_deg: float = 0.0,
+                        cam_yaw_deg: float = 0.0) -> tuple[list[dict], dict]:
     """Backproject da disparidade do par: z = fx · b / d -> pontos ENU coloridos com (u,v) na imagem 1."""
     disp = disp_result["disparity"]
     mh, mw = disp.shape[:2]
-    cam = camera_pose(pose1, mw, mh, fov_deg)
+    cam = camera_pose(pose1, mw, mh, fov_deg, cam_pitch_deg=cam_pitch_deg,
+                      cam_roll_deg=cam_roll_deg, cam_yaw_deg=cam_yaw_deg)
     K, Rcw, C = cam["K"], cam["Rcw"], cam["C"]
     fx, fy, cx, cy = K["fx"], K["fy"], K["cx"], K["cy"]
     h_orig, w_orig = img1_bgr.shape[:2]
@@ -342,7 +352,9 @@ def disparity_to_points(disp_result: dict, img1_bgr: np.ndarray, pose1: dict, ba
 
 def calibrate_mono_scale(disp_mono: np.ndarray, disp_result: dict, baseline_m: float, pose1: dict,
                          fov_deg: float, min_depth_m: float = 0.4, max_depth_m: float = 25.0,
-                         step_px: int = 8, min_disp: float = 0.5, min_samples: int = 12) -> dict:
+                         step_px: int = 8, min_disp: float = 0.5, min_samples: int = 12,
+                         cam_pitch_deg: float = 0.0, cam_roll_deg: float = 0.0,
+                         cam_yaw_deg: float = 0.0) -> dict:
     """Escala métrica do modelo monocular ancorada pela baseline/disparidade do par.
 
     A profundidade estéreo z_st = fx·b/d do par é comparada com o disp_mono nos mesmos pixels.
@@ -358,7 +370,8 @@ def calibrate_mono_scale(disp_mono: np.ndarray, disp_result: dict, baseline_m: f
         h_orig, w_orig = disp_mono.shape[:2]
         disp = disp_result["disparity"]
         mh, mw = disp.shape[:2]
-        cam = camera_pose(pose1, mw, mh, fov_deg)
+        cam = camera_pose(pose1, mw, mh, fov_deg, cam_pitch_deg=cam_pitch_deg,
+                          cam_roll_deg=cam_roll_deg, cam_yaw_deg=cam_yaw_deg)
         fx = cam["K"]["fx"]
         step = max(2, int(step_px or 8))
         sx, sy = w_orig / float(mw), h_orig / float(mh)

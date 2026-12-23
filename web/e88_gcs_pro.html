@@ -585,6 +585,9 @@
           </div>
           <div class="grid2" style="margin-top:4px">
             <label>FOV da câmera (°) <input id="depthFov" type="number" min="30" max="150" step="1" value="70" /></label>
+            <label title="Inclinação da câmera em relação ao corpo do drone: + olhando para cima, − olhando para baixo. É somada à atitude (EKF/IMU).">Ângulo câmera pitch (°) <input id="depthCamPitch" type="number" min="-90" max="90" step="1" value="0" /></label>
+            <label title="Rolagem da câmera em relação ao corpo (graus).">Ângulo câmera roll (°) <input id="depthCamRoll" type="number" min="-45" max="45" step="1" value="0" /></label>
+            <label title="Giro da câmera em relação ao corpo (graus; + para a direita).">Ângulo câmera yaw (°) <input id="depthCamYaw" type="number" min="-90" max="90" step="1" value="0" /></label>
             <label>Profundidade máx (m) <input id="depthMaxM" type="number" min="5" max="80" step="5" value="50" /></label>
           </div>
           <div class="grid2" style="margin-top:4px">
@@ -2882,6 +2885,9 @@
           if ($('depthSource')) $('depthSource').value = d.config.source || 'off';
           if ($('depthStep')) $('depthStep').value = String(d.config.sample_step_px ?? 4);
           if ($('depthFov')) $('depthFov').value = String(d.config.fov_deg ?? 70);
+          if ($('depthCamPitch')) $('depthCamPitch').value = String(d.config.camera_pitch_deg ?? 0);
+          if ($('depthCamRoll')) $('depthCamRoll').value = String(d.config.camera_roll_deg ?? 0);
+          if ($('depthCamYaw')) $('depthCamYaw').value = String(d.config.camera_yaw_deg ?? 0);
           if ($('depthMaxM')) $('depthMaxM').value = String(d.config.max_depth_m ?? 50);
           if ($('depthSurfaceOnly')) $('depthSurfaceOnly').checked = d.config.surface_only !== false;
           if ($('depthDenseMesh')) $('depthDenseMesh').checked = d.config.dense_mesh !== false;
@@ -2901,6 +2907,9 @@
         source: $('depthSource')?.value || 'model',
         sample_step_px: Math.max(4, Math.min(64, parseInt($('depthStep')?.value || '4', 10) || 4)),
         fov_deg: Math.max(20, Math.min(140, parseFloat($('depthFov')?.value || '70') || 70)),
+        camera_pitch_deg: Math.max(-90, Math.min(90, parseFloat($('depthCamPitch')?.value || '0') || 0)),
+        camera_roll_deg: Math.max(-45, Math.min(45, parseFloat($('depthCamRoll')?.value || '0') || 0)),
+        camera_yaw_deg: Math.max(-90, Math.min(90, parseFloat($('depthCamYaw')?.value || '0') || 0)),
         max_depth_m: Math.max(5, Math.min(80, parseFloat($('depthMaxM')?.value || '50') || 50)),
         surface_only: $('depthSurfaceOnly')?.checked !== false,
         dense_mesh: $('depthDenseMesh')?.checked !== false,

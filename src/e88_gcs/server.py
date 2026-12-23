@@ -136,6 +136,20 @@ def _restore_dense_mesh() -> bool:
         return False
 # YOLOE-26n-seg na imagem -> âncoras visuais com volumetria (bbox 2D <-> caixa 3D).
 yoloe_finder = YoloeAnchorFinder()
+
+
+def _sync_yoloe_camera_cfg() -> None:
+    """Mantem no YOLOE o FOV e o angulo da camera configurados no depth_pipeline."""
+    try:
+        c = depth_pipeline.config
+        yoloe_finder.configure({
+            "fov_deg": c.get("fov_deg", 70.0),
+            "camera_pitch_deg": c.get("camera_pitch_deg", 0.0),
+            "camera_roll_deg": c.get("camera_roll_deg", 0.0),
+            "camera_yaw_deg": c.get("camera_yaw_deg", 0.0),
+        })
+    except Exception:
+        pass
 # Follow: clique na câmera trava o objeto; LK+Kalman na base segue; pacote ENU/template vai p/ o ESP32-S3 seguir autônomo.
 follow_tracker = FollowTracker()
 _follow_control_enabled: bool = False
@@ -267,7 +281,7 @@ try:
     _saved_yoloe = db.get_kv("yoloe_config")
     if isinstance(_saved_yoloe, dict) and _saved_yoloe:
         yoloe_finder.configure(_saved_yoloe)
-    yoloe_finder.configure({"fov_deg": depth_pipeline.config.get("fov_deg", 70.0)})
+    _sync_yoloe_camera_cfg()
 except Exception:
     pass
 _saved_fps = db.get_kv("soop_fingerprints")
@@ -651,6 +665,9 @@ def _maybe_persist_dynamic(force: bool = False) -> None:
 class DepthConfigRequest(BaseModel):
     source: str | None = None
     fov_deg: float | None = None
+    camera_pitch_deg: float | None = None
+    camera_roll_deg: float | None = None
+    camera_yaw_deg: float | None = None
     min_depth_m: float | None = None
     max_depth_m: float | None = None
     orb_features: int | None = None
@@ -743,7 +760,7 @@ def _run_depth_yolo(image_bgr, pose: dict, force_yolo: bool = False) -> dict:
                 yolo_img = image_bgr[:, : image_bgr.shape[1] // 2]
             if yolo_img is None or yolo_img.size == 0:
                 yolo_img = image_bgr
-        yoloe_finder.configure({"fov_deg": depth_pipeline.config.get("fov_deg", 70.0)})
+        _sync_yoloe_camera_cfg()
         dets = yoloe_finder.detect(yolo_img)
         out["detections"] = [{k: v for k, v in d.items() if k != "mask_polygons"} for d in dets]
         ref_lat, ref_lon = controller.state.ref_lat, controller.state.ref_lon
@@ -1051,6 +1068,9 @@ def _run_pair_yolo(img1_bgr, img2_bgr, pose1: dict, pose2: dict, b_cmd_m: float,
         img2_bgr = cv2.resize(img2_bgr, (img1_bgr.shape[1], img1_bgr.shape[0]), interpolation=cv2.INTER_AREA)
     cfg = depth_pipeline.config
     fov = float(cfg.get("fov_deg", 70.0))
+    cam_kw = {"cam_pitch_deg": float(cfg.get("camera_pitch_deg", 0.0) or 0.0),
+              "cam_roll_deg": float(cfg.get("camera_roll_deg", 0.0) or 0.0),
+              "cam_yaw_deg": float(cfg.get("camera_yaw_deg", 0.0) or 0.0)}
     h, w = img1_bgr.shape[:2]
     src = str(source_override or cfg.get("source", "model"))
     if src not in ("binocular", "model", "orb"):
@@ -1058,7 +1078,8 @@ def _run_pair_yolo(img1_bgr, img2_bgr, pose1: dict, pose2: dict, b_cmd_m: float,
 
     base = estimate_baseline(pose1, pose2, b_cmd_m, fov, w, h,
                              min_baseline_m=float(cfg.get("pair_min_baseline_m", 0.015) or 0.015),
-                             max_rotation_deg=float(cfg.get("pair_max_rotation_deg", 8.0) or 8.0))
+                             max_rotation_deg=float(cfg.get("pair_max_rotation_deg", 8.0) or 8.0),
+                             **cam_kw)
     out["baseline"] = base
     if not base.get("valid"):
         out["reason"] = base.get("reason") or "baseline_invalida"
@@ -1069,14 +1090,15 @@ def _run_pair_yolo(img1_bgr, img2_bgr, pose1: dict, pose2: dict, b_cmd_m: float,
         pose1, pose2 = pose2, pose1
         base = estimate_baseline(pose1, pose2, b_cmd_m, fov, w, h,
                                  min_baseline_m=float(cfg.get("pair_min_baseline_m", 0.015) or 0.015),
-                                 max_rotation_deg=float(cfg.get("pair_max_rotation_deg", 8.0) or 8.0))
+                                 max_rotation_deg=float(cfg.get("pair_max_rotation_deg", 8.0) or 8.0),
+                                 **cam_kw)
         out["baseline"] = base
         if not base.get("valid"):
             out["reason"] = base.get("reason") or "baseline_invalida"
             return out
 
     # 1) compensa rotação residual entre as capturas (IMU/EKF ΔR) -> par retificado horizontal
-    img2_aligned, warp_info = warp_second_to_first(img2_bgr, pose1, pose2, fov)
+    img2_aligned, warp_info = warp_second_to_first(img2_bgr, pose1, pose2, fov, **cam_kw)
     out["warp"] = warp_info
     # 2) validação por imagem (ORB): precisa haver paralaxe horizontal (dx>0) e dy pequeno
     motion = image_motion_check(img1_bgr, img2_aligned)
@@ -1097,7 +1119,7 @@ def _run_pair_yolo(img1_bgr, img2_bgr, pose1: dict, pose2: dict, b_cmd_m: float,
 
     if src == "binocular":
         pts, meta = disparity_to_points(disp_res, img1_bgr, pose1, b_m, fov, step_px=step,
-                                        min_depth_m=min_d, max_depth_m=max_d)
+                                        min_depth_m=min_d, max_depth_m=max_d, **cam_kw)
         out["depth"] = {**meta, "source": "binocular", "calibration": "pair_baseline",
                         "baseline_m": base["baseline_m"], "baseline_sigma_m": base["sigma_m"],
                         "baseline_source": base["source"], "reason": None if pts else "sem_disparidade_valida"}
@@ -1107,7 +1129,8 @@ def _run_pair_yolo(img1_bgr, img2_bgr, pose1: dict, pose2: dict, b_cmd_m: float,
             out["reason"] = err or "modelo_indisponivel"
             return out
         cal = calibrate_mono_scale(disp_mono, disp_res, b_m, pose1, fov,
-                                   min_depth_m=min_d, max_depth_m=max_d, step_px=max(4, step // 2))
+                                   min_depth_m=min_d, max_depth_m=max_d, step_px=max(4, step // 2),
+                                   **cam_kw)
         out["calibrate"] = cal
         if not cal.get("valid"):
             out["reason"] = f"escala_par_falhou: {cal.get('reason')}"
@@ -1122,7 +1145,7 @@ def _run_pair_yolo(img1_bgr, img2_bgr, pose1: dict, pose2: dict, b_cmd_m: float,
                         "disparity_valid_pct": meta_valid_pct(disp_res), "reason": None if pts else "sem_pontos_validos"}
     else:  # orb: triangulação por pose entre as duas capturas (mesma lógica do ORB), usa baseline do par
         pts, meta = disparity_to_points(disp_res, img1_bgr, pose1, b_m, fov, step_px=step,
-                                        min_depth_m=min_d, max_depth_m=max_d)
+                                        min_depth_m=min_d, max_depth_m=max_d, **cam_kw)
         out["depth"] = {**meta, "source": "orb", "calibration": "pair_baseline",
                         "baseline_m": base["baseline_m"], "reason": None if pts else "sem_disparidade_valida"}
 
@@ -1139,7 +1162,7 @@ def _run_pair_yolo(img1_bgr, img2_bgr, pose1: dict, pose2: dict, b_cmd_m: float,
 
     use_yolo = force_yolo or bool(yoloe_finder.config.get("enabled"))
     if use_yolo:
-        yoloe_finder.configure({"fov_deg": fov})
+        _sync_yoloe_camera_cfg()
         dets = yoloe_finder.detect(img1_bgr)
         out["detections"] = [{k: v for k, v in d.items() if k != "mask_polygons"} for d in dets]
         ref_lat, ref_lon = controller.state.ref_lat, controller.state.ref_lon
@@ -1312,7 +1335,7 @@ def api_depth_config_get() -> dict:
 def api_depth_config_set(req: DepthConfigRequest) -> dict:
     cfg = depth_pipeline.configure(req.model_dump(exclude_none=True))
     db.set_kv("depth_config", cfg)
-    yoloe_finder.configure({"fov_deg": cfg.get("fov_deg", 70.0)})
+    _sync_yoloe_camera_cfg()
     out = {"ok": True, **depth_pipeline.status(), "pair_matcher": pair_matcher.status()}
     _emit_event("depth_config", out, {"type": "depth_config", **out})
     return out
@@ -1352,7 +1375,7 @@ def api_yoloe_status() -> dict:
 def api_yoloe_config(req: YoloeConfigRequest) -> dict:
     cfg = yoloe_finder.configure(req.model_dump(exclude_none=True))
     db.set_kv("yoloe_config", {k: cfg.get(k) for k in ("enabled", "confidence", "imgsz", "iou")})
-    yoloe_finder.configure({"fov_deg": depth_pipeline.config.get("fov_deg", 70.0)})
+    _sync_yoloe_camera_cfg()
     out = {"ok": True, **yoloe_finder.status()}
     _emit_event("yoloe_config", out, {"type": "yoloe_config", **out})
     return out

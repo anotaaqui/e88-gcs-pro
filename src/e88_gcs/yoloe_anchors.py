@@ -52,7 +52,8 @@ class YoloeAnchorFinder:
         self.model_path = Path(model_path) if model_path else (Path(env_m) if env_m else _models_dir() / "yoloe-26n-seg.onnx")
         env_p = os.environ.get("E88_YOLOE_PROMPTS", "").strip()
         self.prompts_path = Path(prompts_path) if prompts_path else (Path(env_p) if env_p else _models_dir() / "yoloe-26n-seg.prompts.json")
-        self.config = {"enabled": False, "confidence": 0.30, "imgsz": 640, "iou": 0.5, "fov_deg": 70.0}
+        self.config = {"enabled": False, "confidence": 0.30, "imgsz": 640, "iou": 0.5, "fov_deg": 70.0,
+                       "camera_pitch_deg": 0.0, "camera_roll_deg": 0.0, "camera_yaw_deg": 0.0}
         self._model = None
         self._names: list[str] = []
         self._lock = threading.RLock()
@@ -74,6 +75,11 @@ class YoloeAnchorFinder:
             c["iou"] = round(max(0.1, min(0.95, float(patch["iou"]))), 2)
         if "fov_deg" in patch and patch["fov_deg"] is not None:
             c["fov_deg"] = round(max(20.0, min(140.0, float(patch["fov_deg"]))), 1)
+        for key, lo, hi in (("camera_pitch_deg", -90.0, 90.0),
+                            ("camera_roll_deg", -45.0, 45.0),
+                            ("camera_yaw_deg", -90.0, 90.0)):
+            if key in patch and patch[key] is not None:
+                c[key] = round(max(lo, min(hi, float(patch[key]))), 1)
         with self._lock:
             self.config = c
             return dict(c)
@@ -295,7 +301,10 @@ class YoloeAnchorFinder:
             elif image_size is not None:
                 # sem profundidade na bbox: raio do pé da bbox até o piso z=0 (altitude + pitch/FOV)
                 w, h = image_size
-                cam = camera_pose(pose, w, h, float(self.config.get("fov_deg", 70.0)))
+                cam = camera_pose(pose, w, h, float(self.config.get("fov_deg", 70.0)),
+                                  cam_pitch_deg=float(self.config.get("camera_pitch_deg", 0.0) or 0.0),
+                                  cam_roll_deg=float(self.config.get("camera_roll_deg", 0.0) or 0.0),
+                                  cam_yaw_deg=float(self.config.get("camera_yaw_deg", 0.0) or 0.0))
                 K = cam["K"]; C = cam["C"]; Rc = cam["Rcw"]
                 u = (x1 + x2) / 2.0; v = y2
                 ray_w = Rc.T @ np.array([(u - K["cx"]) / K["fx"], (v - K["cy"]) / K["fy"], 1.0])
