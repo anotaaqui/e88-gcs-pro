@@ -1310,10 +1310,14 @@
         r = await postApi('/api/unlock', {});
       }
       else if (action === 'subir_motor') {
-        // Igual ao controle fisico: se o link estiver desligado, faz o LIGAR/PAREAR
-        // (calibra giro 0x80 + destrava 0x40) e entao o pulso de throttle que liga os motores.
+        // Sobe suave: so o takeoff 0x01 (~1 s, sobe ate a altitude de hover e segura).
+        // Nada de pulso de throttle junto (testado: takeoff + throttle sobe demais).
         if (!e88LinkInfo.enabled) await e88LigarDrone();
-        r = await postApi('/api/rc/pulse', { axis: 'throttle', direction: 'up', value: 0.45, duration_ms: 1300 });
+        r = await postApi('/api/takeoff', { alt_m: 1.5 });
+        if (r && r.ok) {
+          e88ReleasePointers(); e88KeysDown.clear();
+          r = await postApi('/api/rc', { roll: 0, pitch: 0, throttle: 0, yaw: 0 });
+        }
       }
       else if (action === 'takeoff') r = await postApi('/api/takeoff', { alt_m: 1.5 });
       else if (action === 'land') r = await postApi('/api/land', {});
@@ -1612,10 +1616,10 @@
       bindQuick('e88QuickEmerg', 'emergency_stop'); bindQuick('e88QuickHover', 'hover');
       bindQuick('e88QuickRtl', 'rtl'); bindQuick('e88QuickCal', 'calibrate_gyro');
       bindQuick('e88QuickCamera', 'camera_toggle'); bindQuick('e88QuickHeadless', 'headless_toggle');
-      bindQuick('e88QuickAlt', 'altitude_toggle'); bindQuick('e88QuickFlip', 'flip');
+      bindQuick('e88QuickAlt', 'altitude_toggle');
       bindQuick('e88QuickStop', 'stop_flight');
       // Botoes do controle simulado (mesmas funcoes do controle real / firmware E88).
-      bindQuick('e88MainFlip', 'flip'); bindQuick('e88MainHeadless', 'headless_toggle');
+      bindQuick('e88MainHeadless', 'headless_toggle');
       bindQuick('e88MainCal', 'calibrate_gyro'); bindQuick('e88MainCamera', 'camera_toggle');
       bindQuick('e88MainRtl', 'rtl'); bindQuick('e88MainStop', 'stop_flight');
       bindQuick('e88MainHover', 'hover'); bindQuick('e88QuickGear', 'gear_cycle');
@@ -4290,7 +4294,7 @@
             <div class="e88-center-col">
               <button id="btnStartDrone" class="e88-btn-power" title="Liga e pareia o drone: conecta C3 + bridge + link + calibra giro (0x80) + destrava hélice (0x40)">⏻ LIGAR / PAREAR</button>
               <button id="e88QuickUnlock" class="e88-btn-unlock" title="Destravar hélices (unlock 0x40, 800 ms) sem decolar">🔓 DESTRAVAR HÉLICE</button>
-              <button id="e88QuickTakeoff" class="e88-btn-takeoff" title="Pulso de throttle para cima: liga os motores e sobe (como o stick do controle)">▲ SUBIR / LIGAR MOTOR</button>
+              <button id="e88QuickTakeoff" class="e88-btn-takeoff" title="Decolagem suave: takeoff 0x01 por 1 s (sobe até a altitude de hover e segura)">▲ SUBIR / LIGAR MOTOR</button>
               <button id="e88QuickLand" class="e88-btn-land" title="Pousar">▼ POUSAR</button>
               <button id="e88QuickEmerg" class="e88-btn-emerg" title="Emergência: corta motores">■ EMERGÊNCIA</button>
             </div>
@@ -4304,7 +4308,6 @@
             </div>
           </div>
           <div class="e88-mini-row" style="grid-template-columns:repeat(4,1fr);margin-top:6px" title="Funções do controle real (firmware E88)">
-            <button id="e88MainFlip" title="Flip 360° (flag 0x08)">🔄 FLIP</button>
             <button id="e88MainHeadless" title="Modo headless (flag 0x10)">🧭 HEADLESS</button>
             <button id="e88MainCal" title="Calibrar giroscópio (flag 0x80)">🎯 CALIBRAR</button>
             <button id="e88MainCamera" title="Trocar câmera (06 01/06 02)">📷 CÂMERA</button>
@@ -4390,7 +4393,6 @@
           <button id="e88QuickCamera" title="Trocar câmera">Câmera</button>
           <button id="e88QuickHeadless" title="Headless">Headless</button>
           <button id="e88QuickAlt" title="Altitude hold">Alt. hold</button>
-          <button id="e88QuickFlip" title="Flip">Flip</button>
           <button id="e88QuickStop" title="Stop flight">Stop flight</button>
           <button id="e88TestNeutral" title="Soltar stick (neutro)">Neutro</button>
         </div>

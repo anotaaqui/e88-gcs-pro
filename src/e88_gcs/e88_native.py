@@ -153,7 +153,13 @@ def action_encoding(profile: str, action: str, *, headless: bool = False,
         if action in LEGACY_FLAGS:
             # unlock (0x40) e calibracao (0x80) precisam de mais frames (~0,6-0,8 s) para o
             # drone reconhecer o botao do controle; takeoff/land/etc ficam em 320 ms.
-            dur = 800 if action == "unlock" else (650 if action == "calibrate_gyro" else 320)
+            # Calibracao: o app oficial segura a flag por ~2 s (testado em bancada).
+            # takeoff/land/emergency: o app oficial segura a flag por ~1 s (testado: sem
+            # o 0x01 sustentado o drone gira no chao mas nao decola pela bridge).
+            dur = (800 if action == "unlock"
+                   else 2000 if action == "calibrate_gyro"
+                   else 1000 if action in ("takeoff", "land", "emergency_stop")
+                   else 320)
             return {"kind": "control_flag", "flags": LEGACY_FLAGS[action], "duration_ms": dur}
         if action == "headless_off":
             return {"kind": "control_flag", "flags": 0, "duration_ms": 320, "headless": False}
@@ -450,6 +456,11 @@ class E88NativeLink:
                 seq.append("calibrate_gyro")
             if "unlock" in caps:
                 seq.append("unlock")
+            if prof == "e88pro_7099_legacy9" and "return_home" in caps:
+                # TC 9 bytes: 0x40 consta como "nao usado" no app oficial e o 0x20
+                # (fast return/unlock) destravou na bancada via bridge C3. Envia os dois
+                # na sequencia de ligar (so no chao, antes do primeiro throttle).
+                seq.append("return_home")
             if prof == "e88pro_7099_gl21" and "altitude_hold_on" in caps:
                 seq.append("altitude_hold_on")
         steps: list[dict[str, Any]] = []

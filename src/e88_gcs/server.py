@@ -1838,9 +1838,15 @@ def api_unlock() -> dict:
     cal = e88_native.action("calibrate_gyro")
     steps.append({"action": "calibrate_gyro", **cal})
     if cal.get("ok"):
-        time.sleep(float(cal.get("duration_ms", 650)) / 1000.0 + 0.12)
+        time.sleep(float(cal.get("duration_ms", 2000)) / 1000.0 + 0.12)
     native = e88_native.action("unlock")
     steps.append({"action": "unlock", **native})
+    if str(cfg.get("profile")) == "e88pro_7099_legacy9":
+        # TC 9 bytes: o unlock que girou na bancada foi com 0x20 apos o 0x40 (ver start_sequence).
+        alt = e88_native.action("return_home")
+        steps.append({"action": "return_home", **alt})
+        if alt.get("ok"):
+            time.sleep(float(alt.get("duration_ms", 320)) / 1000.0 + 0.12)
     ok = bool(native and native.get("ok"))
     return {"ok": ok, "armed": True, "mode": "FREE", "native": native, "steps": steps,
             "hint": ("hélices destravadas; empurre o throttle para cima para subir" if ok
