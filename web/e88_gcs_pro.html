@@ -1239,16 +1239,9 @@
       const linkOn = !!(cfg.enabled && nat.running);
       const tx = Number(st.tx || 0), rx = Number(st.rx || 0);
       const rows = [
-        ['e88H1', serOk, 'Base ↔ C3 (USB)',
-          serOk ? `OK · ${ser.port || 'COM6'}`
-                : 'SEM CONEXÃO — confira o cabo USB do C3 na 183 e a porta COM6 em ⚙ Avançado'],
-        ['e88H2', wifiOk, 'C3 ↔ Drone (Wi‑Fi)',
-          wifiOk ? `OK · ${br.ssid || ''}${br.ip && br.ip !== '-' ? ' · IP ' + br.ip : ''}`
-                 : `NÃO CONECTADO — ligue o drone (luzes piscando); persistindo, ⚙ Avançado → Escanear Wi‑Fi (C3) → selecione a rede → Conectar`],
-        ['e88H3', !!(linkOn && tx > 0), 'C3 pareado / link E88',
-          (linkOn && tx > 0) ? `OK · link ativo, comandos enviados (${tx} tx)`
-            : (linkOn ? `Link ligado sem envio — aperte ⏻ LIGAR / PAREAR; confira o drone ligado`
-                      : 'NÃO pareado — aperte ⏻ LIGAR / PAREAR (faz C3 + bridge + calibração + unlock)')],
+        ['e88H1', serOk, 'Base ↔ C3 (USB)'],
+        ['e88H2', wifiOk, 'C3 ↔ Drone (Wi‑Fi)'],
+        ['e88H3', !!(linkOn && tx > 0), 'C3 pareado / link E88'],
       ];
       // C3 desligado (sem USB e sem bridge): prioridade base direta -> mostra so Base <-> Drone
       if (!serOk && !wifiOk) {
@@ -1256,19 +1249,17 @@
         const el1 = $('e88H1');
         if (el1) {
           el1.className = 'e88-hrow ' + (directOk ? 'ok' : 'bad');
-          el1.innerHTML = directOk
-            ? `<span>✅</span><span><b>Base ↔ Drone (direto UDP):</b> OK · drone respondendo em ${cfg.host || '192.168.1.1'}:${cfg.port || 7099} (${tx} tx / ${rx} rx)</span>`
-            : `<span>❌</span><span><b>Base ↔ Drone (direto UDP):</b> SEM RESPOSTA do drone (${tx} tx / ${rx} rx) — conecte a 183 no Wi‑Fi do drone (ex.: WIFI-UFO-…), confira IP 192.168.1.x e aperte ⏻ LIGAR / PAREAR</span>`;
+          el1.innerHTML = `<span>${directOk ? '✅' : '❌'}</span><span><b>Base ↔ Drone (direto UDP)</b></span>`;
         }
         ['e88H2', 'e88H3'].forEach(id => { const e = $(id); if (e) e.style.display = 'none'; });
         if ($('e88CtrlState')) $('e88CtrlState').textContent = directOk ? 'PRONTO' : (linkOn ? 'LINK ON' : 'LINK OFF');
         return;
       }
       ['e88H2', 'e88H3'].forEach(id => { const e = $(id); if (e) e.style.display = ''; });
-      rows.forEach(([id, ok, title, msg]) => {
+      rows.forEach(([id, ok, title]) => {
         const el = $(id); if (!el) return;
         el.className = 'e88-hrow ' + (ok ? 'ok' : 'bad');
-        el.innerHTML = `<span>${ok ? '✅' : '❌'}</span><span><b>${title}:</b> ${msg}</span>`;
+        el.innerHTML = `<span>${ok ? '✅' : '❌'}</span><span><b>${title}</b></span>`;
       });
       if ($('e88CtrlState')) $('e88CtrlState').textContent = (linkOn && tx > 0) ? 'PRONTO' : (linkOn ? 'LINK ON' : 'LINK OFF');
     }
@@ -4250,6 +4241,11 @@
         <div class="e88-ctrl-head">
           <div class="kv" style="flex:1"><div class="k">Link E88</div><div id="e88LinkStatus" class="v">desligado</div></div>
           <button id="btnOpenE88Cfg" title="Avançado: transporte, bridge C3, perfil e mapeamento">⚙ Avançado</button>
+        </div>
+        <div id="e88Health">
+          <div class="e88-hrow" id="e88H1"><span>⏳</span><span><b>Base ↔ C3 (USB)</b></span></div>
+          <div class="e88-hrow" id="e88H2"><span>⏳</span><span><b>C3 ↔ Drone (Wi‑Fi)</b></span></div>
+          <div class="e88-hrow" id="e88H3"><span>⏳</span><span><b>C3 pareado / link E88</b></span></div>
         </div>
         <div class="e88-controller">
           <div class="e88-ctrl-head">
