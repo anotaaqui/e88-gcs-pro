@@ -69,6 +69,22 @@
       min-width: 26px; padding: 1px 6px; font-size: 10px; line-height: 1.5;
     }
     .btn-max:hover, .btn-collapse:hover { color: var(--accent); border-color: var(--accent); }
+    /* Menu Opções (topo) + visibilidade de janelas: ocultar tira do palco (display:none),
+       nunca minimiza; janelas visíveis continuam arrastando/redimensionando/maximizando. */
+    .panel.win-hidden { display: none !important; }
+    #optionsMenu {
+      display: none; position: fixed; z-index: 10000; width: 270px; max-height: 72vh; overflow: auto;
+      background: var(--panel-2); border: 1px solid var(--border-2); border-radius: 8px;
+      box-shadow: 0 10px 28px rgba(0,0,0,.65); padding: 8px; color: var(--text);
+    }
+    #optionsMenu .opt-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; }
+    #optionsMenu .opt-title { font-weight: 800; font-size: 11px; letter-spacing: .05em; text-transform: uppercase; color: var(--accent); }
+    #optionsMenu .opt-sec { font-size: 10px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; padding: 6px 2px 4px; border-top: 1px solid var(--border); }
+    .win-vis-list { display: flex; flex-direction: column; gap: 3px; }
+    .win-vis-row { display: flex; align-items: center; gap: 7px; padding: 5px 6px; border-radius: 5px; cursor: pointer; font-size: 11px; }
+    .win-vis-row:hover { background: var(--panel-3); }
+    .win-vis-row input { accent-color: var(--accent); cursor: pointer; margin: 0; }
+    .win-vis-row span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
     /* Workspace livre: painéis são janelas posicionáveis (arrastar/redimensionar/maximizar),
        estado salvo em localStorage (e88_win_layout_v3). O layout antigo em 3 colunas
@@ -270,18 +286,11 @@
   </style>
 </head>
 <body>
-<div id="linkIndicatorsBar" style="display:flex;gap:8px;flex-wrap:wrap;padding:6px 10px;background:#0b1220;border-bottom:1px solid #1e293b;font-size:12px;">
-      <span id="indBaseE88" class="pill">Base↔E88: —</span>
-      <span id="indBaseC3" class="pill">Base↔C3: —</span>
-      <span id="indC3S3" class="pill">C3↔S3: —</span>
-      <span id="indS3E88" class="pill">S3↔E88: —</span>
-    </div>
   <header class="topbar">
     <span class="brand">E88 GCS PRO v49</span>
     <span id="linkPill" class="pill err">NO LINK</span>
     <span id="armPill" class="pill">DISARMED</span>
     <span id="modePill" class="pill">IDLE</span>
-    <span id="slamPill" class="pill" title="SLAM usado apenas para mapeamento 3D (nuvem/faces). Navegação = Kalman de sensores + âncoras/RSSI Wi-Fi (opcional).">MAPA 3D: 0KF/0P</span>
     <input id="wsUrl" style="width:190px" value="" placeholder="ws://host:8080/ws/telemetry" />
     <input id="apiUrl" style="width:140px" value="" placeholder="http://host:8080" />
     <input id="udpPort" type="number" style="width:72px" value="8888" title="Porta UDP do drone" />
@@ -293,10 +302,19 @@
     <button id="btnOpenE88Remote" class="primary" title="Abre o Controle E88 simulado (controle na tela, teclado e gamepad)">🎮 Controle E88</button>
     <button id="btnOpenE88CfgTop" title="Avançado: transporte, bridge C3, perfil e mapeamento">⚙ Avançado</button>
     <span class="layout-tools">
+      <button id="btnOptionsMenu" title="Opções do painel: visibilidade das janelas">⚙ Opções</button>
       <span class="hint">Arraste pelo título · redimensione pelo canto · duplo clique maximiza</span>
       <button id="btnResetLayout" title="Restaura o layout padrão das janelas">Reordenar Padrão</button>
     </span>
   </header>
+  <div id="optionsMenu" role="menu" aria-label="Opções">
+    <div class="opt-head">
+      <span class="opt-title">Opções</span>
+      <button id="btnOptionsClose" type="button" title="Fechar">✕</button>
+    </div>
+    <div class="opt-sec">Visibilidade de janelas</div>
+    <div id="winVisList" class="win-vis-list"></div>
+  </div>
 
   <main class="workspace">
     <!-- Coluna Esquerda: Telemetria, EKF, Cenas, Âncoras -->
@@ -922,6 +940,71 @@
         resizeTimer = setTimeout(() => { winApplyLayout(false); sync(); }, 150);
       });
     }
+    // ===== Visibilidade de janelas (menu Opções): some do palco, não minimiza =====
+    const WIN_VIS_KEY = 'e88_win_visibility_v1';
+    let winVisibility = {};
+    function winVisLoad() {
+      try {
+        const d = JSON.parse(localStorage.getItem(WIN_VIS_KEY) || '{}');
+        return (d && typeof d === 'object') ? d : {};
+      } catch { return {}; }
+    }
+    function winVisSave() { try { localStorage.setItem(WIN_VIS_KEY, JSON.stringify(winVisibility)); } catch {} }
+    function winVisApply(id, visible, save = true) {
+      const p = winEls[id]; if (!p) return;
+      winVisibility[id] = !!visible;
+      p.classList.toggle('win-hidden', !visible);
+      if (!visible) p.classList.remove('active-win');
+      if (save) winVisSave();
+      if (typeof window.__e88SyncSizes === 'function') setTimeout(window.__e88SyncSizes, 30);
+      const cb = document.querySelector(`#winVisList input[data-win-id="${id}"]`);
+      if (cb && cb.checked !== !!visible) cb.checked = !!visible;
+    }
+    function winVisInit() {
+      winVisibility = winVisLoad();
+      const host = $('winVisList'); if (host) host.innerHTML = '';
+      for (const [id, p] of Object.entries(winEls)) {
+        const visible = winVisibility[id] !== false;
+        winVisibility[id] = visible;
+        p.classList.toggle('win-hidden', !visible);
+        if (!host) continue;
+        const tEl = p.querySelector(':scope > .panel-hd .panel-title');
+        const title = ((tEl && tEl.textContent) || p.dataset.title || id).trim();
+        const row = document.createElement('label');
+        row.className = 'win-vis-row';
+        row.title = visible ? 'Clique para ocultar do palco' : 'Clique para mostrar no palco';
+        const cb = document.createElement('input');
+        cb.type = 'checkbox'; cb.checked = visible; cb.dataset.winId = id;
+        cb.onchange = () => winVisApply(id, cb.checked);
+        const sp = document.createElement('span'); sp.textContent = title;
+        row.append(cb, sp); host.appendChild(row);
+      }
+    }
+    function winOptionsBind() {
+      const btn = $('btnOptionsMenu'), menu = $('optionsMenu'), closeBtn = $('btnOptionsClose');
+      if (!btn || !menu) return;
+      const place = () => {
+        const r = btn.getBoundingClientRect();
+        menu.style.top = Math.min(window.innerHeight - 80, r.bottom + 4) + 'px';
+        menu.style.right = Math.max(8, window.innerWidth - r.right) + 'px';
+        menu.style.left = 'auto';
+      };
+      const toggle = (on) => {
+        const show = on === undefined ? (menu.style.display === 'none' || !menu.style.display) : !!on;
+        if (show) { place(); menu.style.display = 'block'; }
+        else menu.style.display = 'none';
+      };
+      btn.onclick = (ev) => { ev.stopPropagation(); toggle(); };
+      if (closeBtn) closeBtn.onclick = (ev) => { ev.stopPropagation(); toggle(false); };
+      menu.addEventListener('click', ev => ev.stopPropagation());
+      document.addEventListener('pointerdown', ev => {
+        if (menu.style.display !== 'block') return;
+        if (menu.contains(ev.target) || btn.contains(ev.target)) return;
+        toggle(false);
+      }, true);
+      window.addEventListener('keydown', ev => { if (ev.key === 'Escape' && menu.style.display === 'block') toggle(false); });
+      window.addEventListener('resize', () => { if (menu.style.display === 'block') place(); });
+    }
     function winInit() {
       const ws = document.querySelector('.workspace');
       if (!ws) return;
@@ -935,6 +1018,8 @@
         winEls[id] = p;
       }
       winApplyLayout(false);
+      winVisInit();
+      winOptionsBind();
       winBindPointer(ws);
       if ($('boxE88') && !$('boxE88').classList.contains('collapsed')) winBring($('boxE88'));
       if ($('btnResetLayout')) {
@@ -1215,7 +1300,8 @@
     }
     function e88PanelOpen() {
       const p = $('boxE88');
-      return !!(p && !p.classList.contains('collapsed') && p.style.display !== 'none');
+      return !!(p && !p.classList.contains('collapsed') && !p.classList.contains('win-hidden')
+        && p.style.display !== 'none' && getComputedStyle(p).display !== 'none');
     }
     window.__e88RefreshActive = () => {
       window.__e88RemoteActive = e88PanelOpen();
@@ -2680,9 +2766,6 @@
       if (gpsPos) {
         state.gps = gpsPos;
         droneMarker.setLatLng([gpsPos.lat, gpsPos.lon]);
-      }
-      if (st.slam) {
-        $('slamPill').textContent = `MAPA 3D: ${st.slam.keyframes}KF/${st.slam.cloud_points}P`;
       }
       if (st.nav) {
         state.wifiNav = st.nav.wifi_reference !== false;
@@ -4348,31 +4431,5 @@
 
 
       
-
-<script>
-
-    (async function pollTopologyIndicators() {
-      const render = (id, label, ok, extra) => {
-        const el = document.getElementById(id);
-        if (!el) return;
-        el.textContent = `${label}: ${ok ? 'OK' : 'OFF'}${extra ? ' (' + extra + ')' : ''}`;
-        el.classList.toggle('ok', !!ok);
-        el.classList.toggle('err', !ok);
-      };
-      setInterval(async () => {
-        try {
-          const r = await fetch('/api/topology/status', { cache: 'no-store' });
-          if (!r.ok) return;
-          const d = await r.json();
-          const ind = d.indicators || {};
-          render('indBaseE88', 'Base↔E88', ind.base_e88?.online, ind.base_e88?.video_ok ? 'UDP+VID' : 'UDP');
-          render('indBaseC3', 'Base↔C3', ind.base_esp32_c3?.online, `tx:${d.c3_outbox_pending ?? 0}`);
-          render('indC3S3', 'C3↔S3', ind.esp32_c3_esp32_s3?.online, ind.esp32_c3_esp32_s3?.ap_active_on_s3 ? 'AP_SYNC' : 'BURST');
-          render('indS3E88', 'S3↔E88', ind.esp32_s3_e88?.online, `owner:${d.owner || 'base'}`);
-        } catch (_) {}
-      }, 1500);
-    })();
-    
-</script>
 </body>
 </html>
